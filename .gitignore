@@ -15,8 +15,6 @@
 migrate_working_dir/
 .github/help
 logs/
-diagnostics/
-diagnostics/adb/
 /artifacts/
 # IntelliJ related
 *.iml
@@ -67,7 +65,9 @@ app.*.map.json
 /android/app/release
 /android/app/google-services.json
 /ios/Runner/GoogleService-Info.plist
+/ios/Runner/MartenFirebase-Info.plist
 /macos/Runner/GoogleService-Info.plist
+/macos/Runner/MartenFirebase-Info.plist
 
 # Native runtime artifacts are built or supplied separately.
 /android/app/libs/*.aar

@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:dartx/dartx_io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
-import 'package:installed_apps/index.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/model/region.dart';
 import 'package:marten/core/notification/in_app_notification_controller.dart';
@@ -30,21 +29,14 @@ class PerAppProxy extends _$PerAppProxy with AppLogger {
   @override
   Stream<Map<String, int>> build(AppProxyMode? mode) {
     _mode = mode;
-    if (_mode == null) return Stream.value({});
-    unawaited(syncNativeSelection());
-    final appsInfo = InstalledApps.getInstalledApps(false);
-    return Stream.fromFuture(appsInfo).asyncExpand((appsInfo) {
-      final phonePkgs = appsInfo.map((e) => e.packageName).toSet();
-      return ref.watch(appProxyDataSourceProvider).watchFilterForDisplay(phonePkgs: phonePkgs, mode: _mode).map((
-        entryList,
-      ) {
-        return {for (final entry in entryList) entry.pkgName: entry.flags};
-      });
-    });
+    if (mode == null) return Stream.value(const {});
+    return ref
+        .watch(appProxyDataSourceProvider)
+        .watchAll(mode: mode)
+        .map((entries) => {for (final entry in entries) entry.pkgName: entry.flags});
   }
 
   Future<void> updatePkg(String pkg) async {
-    loggy.info('Updationg $pkg status');
     await ref.read(appProxyDataSourceProvider).updatePkg(pkg: pkg, mode: _mode!);
     await syncNativeSelection();
   }
@@ -190,6 +182,9 @@ class PerAppProxy extends _$PerAppProxy with AppLogger {
   }
 
   Future<bool> shareOnGithub() async {
+    const feedbackUrl = String.fromEnvironment('MARTEN_APP_CATALOG_FEEDBACK_URL');
+    final feedback = Uri.tryParse(feedbackUrl);
+    if (feedback == null || feedback.scheme != 'https' || feedback.host.isEmpty) return false;
     final t = ref.watch(translationsProvider).requireValue;
     final region = ref.watch(ConfigOptions.region);
     final mode = ref.watch(Preferences.perAppProxyMode).toAppProxy()!;
@@ -218,8 +213,7 @@ class PerAppProxy extends _$PerAppProxy with AppLogger {
         '  ',
       ).convert({'addedPkgs': userSelected.toList(), 'removedPkgs': forceDeselected.toList()});
       body = '```\n$body\n```';
-      UriUtils.tryLaunch(Uri.parse('https://github.com/Cr0me1ve/Android-GFW-Apps/issues/new?title=$title&body=$body'));
-      return true;
+      return UriUtils.tryLaunch(feedback.replace(queryParameters: {'title': title, 'body': body}));
     } else {
       ref
           .read(inAppNotificationControllerProvider)

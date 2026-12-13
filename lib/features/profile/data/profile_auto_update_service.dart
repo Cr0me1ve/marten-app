@@ -1,4 +1,6 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import 'package:fpdart/fpdart.dart' show unit;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
 import 'package:marten/features/profile/data/profile_data_providers.dart';
@@ -7,7 +9,6 @@ import 'package:marten/features/profile/data/profile_refresh_diagnostics.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:marten/features/profile/model/profile_failure.dart';
 import 'package:marten/utils/custom_loggers.dart';
-import 'package:meta/meta.dart';
 
 final profileAutoUpdateServiceProvider = Provider<ProfileAutoUpdateService>(ProfileAutoUpdateService.new);
 
@@ -104,9 +105,13 @@ class ProfileAutoUpdateService with AppLogger {
     if (profile is! RemoteProfileEntity) return null;
 
     final checkTime = request.now ?? DateTime.now();
-    if (!shouldUpdateProfile(profile, now: checkTime, force: request.force)) {
-      loggy.debug('subscription_refresh outcome=skipped reason=interval');
-      return (id: profile.id, name: profile.name, outcome: ProfileAutoUpdateOutcome.skipped, failure: null);
+    final updateDue = shouldUpdateProfile(profile, now: checkTime, force: request.force);
+    if (!updateDue) {
+      final checkMacosCache = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS && cancelToken == null;
+      if (!checkMacosCache || (await profilesRepo.getRawConfig(id, allowRemoteRecovery: false).run()).isRight()) {
+        loggy.debug('subscription_refresh outcome=skipped reason=interval');
+        return (id: profile.id, name: profile.name, outcome: ProfileAutoUpdateOutcome.skipped, failure: null);
+      }
     }
 
     // A profile reconnect deliberately seals ordinary Dart networking until
@@ -115,7 +120,9 @@ class ProfileAutoUpdateService with AppLogger {
     // zero-duration network error or attempting direct physical egress.
     final result = await _egressAdmission.runWhenAdmitted(
       'subscription refresh',
-      () => profilesRepo.refreshRemote(profile, validate: request.validate, cancelToken: cancelToken).run(),
+      () => updateDue
+          ? profilesRepo.refreshRemote(profile, validate: request.validate, cancelToken: cancelToken).run()
+          : profilesRepo.getRawConfig(id).map((_) => unit).run(),
     );
     return result.match(
       (failure) {

@@ -229,7 +229,7 @@
         "title": "Enrutamiento",
         "perAppProxy": {
           "title": "Proxy por aplicación",
-          "hideSysApps": "Ocultar aplicaciones del sistema",
+          "showAllApps": "Mostrar todas las aplicaciones",
           "options": {
             "import": {
               "clipboard": "Importar selección desde el portapapeles",

@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:marten/core/logger/logger_controller.dart';
 import 'package:marten/core/model/region.dart';
 import 'package:marten/core/preferences/actions_at_closing.dart';
-
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/core/utils/preferences_utils.dart';
 import 'package:marten/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:marten/features/window/notifier/window_notifier.dart';
@@ -21,6 +21,9 @@ abstract class Preferences {
     false,
     overrideValue: _debugIntroPage && kDebugMode ? false : null,
   );
+
+  static final privacyDisclosure = PreferencesNotifier.create<int, int>(privacyDisclosureVersionPrefKey, 0);
+  static final subscriptionPushConsent = PreferencesNotifier.create<bool, bool>(subscriptionPushConsentPrefKey, false);
 
   // Null means that auto selection has not been performed yet.
   static final autoAppsSelectionRegion = PreferencesNotifier.create<Region?, String?>(
@@ -79,6 +82,8 @@ abstract class Preferences {
   );
 
   static final silentStart = PreferencesNotifier.create<bool, bool>("silent_start", false);
+  static final desktopAutoConnect = PreferencesNotifier.create<bool, bool>("desktop_auto_connect", false);
+  static final blockDesktopLan = PreferencesNotifier.create<bool, bool>("block_desktop_lan", PlatformUtils.isWindows);
 
   static final disableMemoryLimit = PreferencesNotifier.create<bool, bool>(
     "disable_memory_limit",

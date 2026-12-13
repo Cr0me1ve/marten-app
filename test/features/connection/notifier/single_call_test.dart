@@ -105,7 +105,7 @@ void main() {
     );
     expect(stopFromManual, isNotEmpty);
     expect(stopFromManual, contains('case Connecting():'));
-    expect(stopFromManual, contains('_abortConnectionImmediately();'));
+    expect(stopFromManual, contains('await _abortConnectionImmediately();'));
   });
 
   test('Android cold-attach avoids startup verification from raw build stream', () {
@@ -230,7 +230,16 @@ void main() {
 
     expect(abort, isNotEmpty);
     expect(abort, contains('final currentStatus = state.valueOrNull;'));
-    expect(abort, contains('if (currentStatus is! Connected && currentStatus is! Connecting) return;'));
+    expect(abort, contains('if (currentStatus is! Connected && currentStatus is! Connecting) {'));
+    expect(
+      abort,
+      contains(
+        'if (windowsVpnProtection.requiresProxy || macosVpnProtection.canDisableProtection) {\n'
+        '        await disconnectDesktopProtection();\n'
+        '      }',
+      ),
+    );
+    expect(abort, contains('return;'));
     expect(abort, contains('await _stopFromManualCommand(currentStatus);'));
     expect(abort, isNot(contains('if (state case AsyncData')));
   });
@@ -266,13 +275,19 @@ void main() {
   test('manual connect is not queued behind an occupied lifecycle gate', () async {
     final gate = SingleCall();
     final releaseRunningOperation = Completer<void>();
+    final operationStarted = Completer<void>();
+    addTearDown(() async {
+      if (!releaseRunningOperation.isCompleted) releaseRunningOperation.complete();
+      await gate.waitForCurrent();
+    });
     var admittedOperations = 0;
 
     final runningOperation = gate.run(() async {
       admittedOperations++;
+      operationStarted.complete();
       await releaseRunningOperation.future;
     }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
+    await operationStarted.future;
 
     final command = manualConnectionCommandForStatus(const Disconnected());
     expect(command, ManualConnectionCommand.connect);
@@ -391,277 +406,197 @@ void main() {
     );
   });
 
-  test('cancel keeps the gate closed until the running task finishes', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    var runs = 0;
-    void onIgnored() {}
+  group('SingleCall ownership and cancellation', () {
+    late SingleCall gate;
+    late _GateTask owner;
+    late List<String> events;
 
-    final firstRun = singleCall.run(() async {
-      runs++;
-      await first.future;
-    }, onIgnored: onIgnored);
-    await Future<void>.delayed(Duration.zero);
+    setUp(() {
+      gate = SingleCall();
+      events = [];
+      owner = _GateTask('owner', events);
+      addTearDown(() async {
+        owner.release();
+        await gate.waitForCurrent();
+      });
+    });
 
-    final ignoredRun = await singleCall.run(() async {
-      runs++;
-    }, onIgnored: onIgnored);
-    expect(ignoredRun, isFalse);
-    expect(runs, 1);
+    test('cancel retains the running owner until its finally completes', () async {
+      var ignored = 0;
+      final running = gate.run(owner.run, onIgnored: () => fail('first owner rejected'));
+      await owner.started.future;
+      gate.cancel();
+      var settled = false;
+      final settledFuture = gate.waitForCurrent().then((_) => settled = true);
 
-    singleCall.cancel();
-    final cancelledIgnoredRun = await singleCall.run(() async {
-      runs++;
-    }, onIgnored: onIgnored);
-    expect(cancelledIgnoredRun, isFalse);
-    expect(runs, 1);
+      expect(gate.isRunning, isTrue);
+      expect(settled, isFalse);
+      expect(await gate.run(() async => fail('overlapping owner'), onIgnored: () => ignored++), isFalse);
+      expect(ignored, 1);
+      expect(events, ['owner:start']);
 
-    first.complete();
-    expect(await firstRun, isTrue);
+      owner.release();
+      expect(await running, isTrue);
+      await settledFuture;
+      expect(settled, isTrue);
+      expect(gate.isRunning, isFalse);
+      expect(events, ['owner:start', 'owner:finally']);
+      expect(await gate.run(() async => events.add('retry'), onIgnored: () => fail('retry rejected')), isTrue);
+      expect(events.last, 'retry');
+    });
 
-    final secondRun = await singleCall.run(() async {
-      runs++;
-    }, onIgnored: onIgnored);
-    expect(secondRun, isTrue);
-    expect(runs, 2);
-  });
-
-  test('cancelled run releases the gate after it completes', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    var runs = 0;
-
-    final firstRun = singleCall.run(() async {
-      runs++;
-      await first.future;
-    }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-    expect(runs, 1);
-
-    singleCall.cancel();
-    first.complete();
-    expect(await firstRun, isTrue);
-
-    final secondRun = await singleCall.run(() async {
-      runs++;
-    }, onIgnored: () {});
-    expect(secondRun, isTrue);
-    expect(runs, 2);
-  });
-
-  test('cancel does not complete active work and waitForCurrent awaits its finally block', () async {
-    final singleCall = SingleCall();
-    final running = Completer<void>();
-    final order = <String>[];
-
-    final firstRun = singleCall.run(() async {
-      order.add('start');
-      try {
-        await running.future;
-      } finally {
-        order.add('finally');
+    test('an occupied gate rejects a new caller before and after cancellation', () async {
+      var ignored = 0;
+      final running = gate.run(owner.run, onIgnored: () => fail('owner rejected'));
+      await owner.started.future;
+      for (final cancel in [false, true]) {
+        if (cancel) gate.cancel();
+        expect(await gate.run(() async => fail('rejected work ran'), onIgnored: () => ignored++), isFalse);
+        expect(gate.isRunning, isTrue);
       }
-    }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-    expect(order, ['start']);
+      expect(ignored, 2);
+      owner.release();
+      expect(await running, isTrue);
+      expect(await gate.run(() async {}, onIgnored: () => fail('retry rejected')), isTrue);
+    });
 
-    singleCall.cancel();
-    final waitForCurrent = singleCall.waitForCurrent();
-    var waitCompleted = false;
-    unawaited(
-      waitForCurrent.then((_) {
-        waitCompleted = true;
-      }),
-    );
+    test('queued replacements enter in order after exact predecessor cleanup', () async {
+      final next = _GateTask('next', events);
+      addTearDown(next.release);
+      final first = gate.run(owner.run, onIgnored: () => fail('owner rejected'));
+      await owner.started.future;
+      final second = gate.run(next.run, waitForCurrent: true, onIgnored: () => fail('replacement rejected'));
+      final third = gate.run(
+        () async => events.add('third'),
+        waitForCurrent: true,
+        onIgnored: () => fail('third rejected'),
+      );
+      expect(events, ['owner:start']);
+      owner.release();
+      expect(await first, isTrue);
+      await next.started.future;
+      expect(events, ['owner:start', 'owner:finally', 'next:start']);
+      expect(gate.isRunning, isTrue);
+      next.release();
+      expect(await second, isTrue);
+      expect(await third, isTrue);
+      expect(events, ['owner:start', 'owner:finally', 'next:start', 'next:finally', 'third']);
+    });
 
-    await Future<void>.delayed(Duration.zero);
-    expect(waitCompleted, isFalse);
-    expect(order, ['start']);
+    test('the newest superseding waiter wins and each discarded waiter is notified once', () async {
+      final running = gate.run(owner.run, onIgnored: () => fail('owner rejected'));
+      await owner.started.future;
+      final superseded = <int>[];
+      final waiters = [
+        for (var i = 0; i < 4; i++)
+          gate.run(
+            () async => events.add('waiter:$i'),
+            waitForCurrent: true,
+            supersedeQueued: true,
+            onSuperseded: () => superseded.add(i),
+            onIgnored: () => fail('queued caller was ignored'),
+          ),
+      ];
+      owner.release();
+      expect(await running, isTrue);
+      expect(await Future.wait(waiters), [false, false, false, true]);
+      expect(superseded, [0, 1, 2]);
+      expect(events, ['owner:start', 'owner:finally', 'waiter:3']);
+    });
 
-    running.complete();
-    expect(await firstRun, isTrue);
-    await waitForCurrent;
-    expect(waitCompleted, isTrue);
-    expect(order, ['start', 'finally']);
-  });
+    test('cancel invalidates queued superseding work without cancelling the owner', () async {
+      final running = gate.run(owner.run, onIgnored: () => fail('owner rejected'));
+      await owner.started.future;
+      var superseded = 0;
+      final queued = gate.run(
+        () async => fail('cancelled queued work ran'),
+        waitForCurrent: true,
+        supersedeQueued: true,
+        onSuperseded: () => superseded++,
+        onIgnored: () => fail('queued work was ignored'),
+      );
+      gate.cancel();
+      expect(gate.isRunning, isTrue);
+      owner.release();
+      expect(await running, isTrue);
+      expect(await queued, isFalse);
+      expect(superseded, 1);
+      expect(gate.isRunning, isFalse);
+    });
 
-  test('rejected concurrent manual disconnect never releases the active disconnect visibility lease', () async {
-    final gate = SingleCall();
-    final releaseFirst = Completer<void>();
-    final visibility = <bool>[];
-    var inProgress = false;
-    var ignored = 0;
+    test('a failed owner releases the gate and wakes its queued successor', () async {
+      final failure = StateError('owner failed');
+      final running = gate.run(() async {
+        await owner.run();
+        throw failure;
+      }, onIgnored: () => fail('owner rejected'));
+      final failureObserved = expectLater(running, throwsA(same(failure)));
+      await owner.started.future;
+      final successor = gate.run(
+        () async => events.add('successor'),
+        waitForCurrent: true,
+        onIgnored: () => fail('successor rejected'),
+      );
+      owner.release();
+      await failureObserved;
+      expect(await successor, isTrue);
+      await gate.waitForCurrent();
+      expect(gate.isRunning, isFalse);
+      expect(events, ['owner:start', 'owner:finally', 'successor']);
+    });
 
-    final first = runExclusiveManualDisconnect(
-      gate: gate,
-      task: () => releaseFirst.future,
-      setInProgress: (value) {
-        inProgress = value;
-        visibility.add(value);
-      },
-      onIgnored: () => ignored++,
-    );
-    await Future<void>.delayed(Duration.zero);
-    expect(inProgress, isTrue);
-    expect(visibility, [true]);
-
-    final second = await runExclusiveManualDisconnect(
-      gate: gate,
-      task: () async => fail('rejected manual disconnect must not run'),
-      setInProgress: (value) {
-        inProgress = value;
-        visibility.add(value);
-      },
-      onIgnored: () => ignored++,
-    );
-    expect(second, isFalse);
-    expect(ignored, 1);
-    expect(inProgress, isTrue);
-    expect(visibility, [true], reason: 'the rejected caller must not release the active visibility lease');
-
-    releaseFirst.complete();
-    expect(await first, isTrue);
-    expect(inProgress, isFalse);
-    expect(visibility, [true, false]);
-  });
-
-  test('manual disconnect releases its visibility lease after task failure', () async {
-    final visibility = <bool>[];
-
-    await expectLater(
-      runExclusiveManualDisconnect(
-        gate: SingleCall(),
-        task: () async => throw StateError('stop failed'),
+    test('a rejected disconnect cannot release the accepted visibility lease', () async {
+      final visibility = <bool>[];
+      var ignored = 0;
+      final running = runExclusiveManualDisconnect(
+        gate: gate,
+        task: owner.run,
         setInProgress: visibility.add,
-        onIgnored: () => fail('the only manual disconnect must not be ignored'),
-      ),
-      throwsA(isA<StateError>()),
-    );
+        onIgnored: () => fail('owner rejected'),
+      );
+      await owner.started.future;
+      expect(visibility, [true]);
+      expect(
+        await runExclusiveManualDisconnect(
+          gate: gate,
+          task: () async => fail('overlap ran'),
+          setInProgress: visibility.add,
+          onIgnored: () => ignored++,
+        ),
+        isFalse,
+      );
+      expect(ignored, 1);
+      expect(visibility, [true]);
+      owner.release();
+      expect(await running, isTrue);
+      expect(visibility, [true, false]);
+    });
 
-    expect(visibility, [true, false]);
-  });
-
-  test('manual replacement waits for the running task instead of being ignored', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    final order = <String>[];
-
-    final firstRun = singleCall.run(() async {
-      order.add('first-start');
-      await first.future;
-      order.add('first-end');
-    }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-
-    var ignored = false;
-    final replacementRun = singleCall.run(
-      () async {
-        order.add('replacement');
-      },
-      waitForCurrent: true,
-      onIgnored: () => ignored = true,
-    );
-    await Future<void>.delayed(Duration.zero);
-    expect(order, ['first-start']);
-
-    first.complete();
-    expect(await firstRun, isTrue);
-    expect(await replacementRun, isTrue);
-    expect(ignored, isFalse);
-    expect(order, ['first-start', 'first-end', 'replacement']);
-  });
-
-  test('queued callers remain serialized', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    final second = Completer<void>();
-    final order = <String>[];
-
-    final firstRun = singleCall.run(() async {
-      order.add('first-start');
-      await first.future;
-      order.add('first-end');
-    }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-
-    final secondRun = singleCall.run(
-      () async {
-        order.add('second-start');
-        await second.future;
-        order.add('second-end');
-      },
-      waitForCurrent: true,
-      onIgnored: () {},
-    );
-    final thirdRun = singleCall.run(
-      () async {
-        order.add('third');
-      },
-      waitForCurrent: true,
-      onIgnored: () {},
-    );
-
-    first.complete();
-    expect(await firstRun, isTrue);
-    await Future<void>.delayed(Duration.zero);
-    expect(order, ['first-start', 'first-end', 'second-start']);
-
-    second.complete();
-    expect(await secondRun, isTrue);
-    expect(await thirdRun, isTrue);
-    expect(order, ['first-start', 'first-end', 'second-start', 'second-end', 'third']);
-  });
-
-  test('latest superseding waiter replaces older queued work', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    final order = <String>[];
-
-    final firstRun = singleCall.run(() async {
-      order.add('first');
-      await first.future;
-    }, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-
-    final replacedRun = singleCall.run(
-      () async => order.add('replaced'),
-      waitForCurrent: true,
-      supersedeQueued: true,
-      onIgnored: () {},
-    );
-    final latestRun = singleCall.run(
-      () async => order.add('latest'),
-      waitForCurrent: true,
-      supersedeQueued: true,
-      onIgnored: () {},
-    );
-
-    first.complete();
-    expect(await firstRun, isTrue);
-    expect(await replacedRun, isFalse);
-    expect(await latestRun, isTrue);
-    expect(order, ['first', 'latest']);
-  });
-
-  test('cancel drops superseding work queued behind the running task', () async {
-    final singleCall = SingleCall();
-    final first = Completer<void>();
-    var queuedRan = false;
-
-    final firstRun = singleCall.run(() => first.future, onIgnored: () {});
-    await Future<void>.delayed(Duration.zero);
-    final queuedRun = singleCall.run(
-      () async => queuedRan = true,
-      waitForCurrent: true,
-      supersedeQueued: true,
-      onIgnored: () {},
-    );
-
-    singleCall.cancel();
-    first.complete();
-    expect(await firstRun, isTrue);
-    expect(await queuedRun, isFalse);
-    expect(queuedRan, isFalse);
+    test('disconnect failure releases its visibility lease and permits retry', () async {
+      final visibility = <bool>[];
+      final failure = StateError('stop failed');
+      await expectLater(
+        runExclusiveManualDisconnect(
+          gate: gate,
+          task: () async => throw failure,
+          setInProgress: visibility.add,
+          onIgnored: () => fail('owner rejected'),
+        ),
+        throwsA(same(failure)),
+      );
+      expect(visibility, [true, false]);
+      expect(gate.isRunning, isFalse);
+      expect(
+        await runExclusiveManualDisconnect(
+          gate: gate,
+          task: () async {},
+          setInProgress: visibility.add,
+          onIgnored: () => fail('retry rejected'),
+        ),
+        isTrue,
+      );
+      expect(visibility, [true, false, true, false]);
+    });
   });
 
   test('auto reconnect is not scheduled after an initial connecting attempt drops', () {
@@ -850,15 +785,20 @@ void main() {
     );
 
     final source = File('lib/features/connection/notifier/connection_notifier.dart').readAsStringSync();
-    final abortBlock = _extractFunctionBlock(source, 'void _abortConnectionImmediately() {');
+    final abortBlock = _extractFunctionBlock(source, 'Future<void> _abortConnectionImmediately() {');
     final cleanupBlock = _extractFunctionBlock(source, 'Future<void> _disconnectAfterAbort(int token) async {');
+    final macosIncompleteCleanup = _extractFunctionBlock(
+      cleanupBlock,
+      'if (Platform.isMacOS && !disconnectSucceeded) {',
+    );
     expect(abortBlock, isNotEmpty);
     expect(cleanupBlock, isNotEmpty);
+    expect(macosIncompleteCleanup, isNotEmpty);
 
     final manualQueueCancelled = abortBlock.indexOf('_manualConnectPending = false;');
     final disconnectLeaseAcquired = abortBlock.indexOf('_manualButtonDisconnectInProgress = true;');
     final immediateDisconnecting = abortBlock.indexOf('state = const AsyncData(Disconnecting());');
-    final cleanupStarted = abortBlock.indexOf('unawaited(_disconnectAfterAbort(token));');
+    final cleanupStarted = abortBlock.indexOf('return _disconnectAfterAbort(token);');
     expect(manualQueueCancelled, isNonNegative);
     expect(disconnectLeaseAcquired, greaterThan(manualQueueCancelled));
     expect(immediateDisconnecting, greaterThan(disconnectLeaseAcquired));
@@ -867,16 +807,29 @@ void main() {
 
     final platformStop = cleanupBlock.indexOf('await _disconnect(showError: false)');
     final platformStopFailure = cleanupBlock.indexOf('return false;', platformStop);
+    final waitForCurrent = cleanupBlock.indexOf('await _singleStart.waitForCurrent();');
+    final macosIncompleteCleanupStart = cleanupBlock.indexOf('if (Platform.isMacOS && !disconnectSucceeded) {');
     final failedStopGuard = cleanupBlock.indexOf('if (!disconnectSucceeded) {');
-    final releaseLease = cleanupBlock.indexOf('_manualButtonDisconnectInProgress = false;');
+    final releaseProtection = cleanupBlock.indexOf('if (!await _releaseDesktopProtectionAfterUserStop()) return;');
+    final resetIdle = cleanupBlock.lastIndexOf('_showIdleDuringAbort = false;');
+    final releaseLease = cleanupBlock.lastIndexOf('_manualButtonDisconnectInProgress = false;');
     final settleInput = cleanupBlock.indexOf('await _settleManualDisconnectInput();');
     expect(platformStop, isNonNegative);
     expect(platformStopFailure, greaterThan(platformStop));
+    expect(waitForCurrent, greaterThan(platformStop));
+    expect(macosIncompleteCleanupStart, greaterThan(waitForCurrent));
     expect(failedStopGuard, greaterThan(platformStop));
     expect(failedStopGuard, greaterThan(platformStopFailure));
-    expect(releaseLease, greaterThan(failedStopGuard));
+    expect(releaseProtection, greaterThan(failedStopGuard));
+    expect(resetIdle, greaterThan(releaseProtection));
+    expect(releaseLease, greaterThan(resetIdle));
     expect(settleInput, greaterThan(releaseLease));
-    expect(_countOccurrences(cleanupBlock, '_manualButtonDisconnectInProgress = false;'), 1);
+    expect(_countOccurrences(cleanupBlock, '_showIdleDuringAbort = false;'), 2);
+    expect(_countOccurrences(cleanupBlock, '_manualButtonDisconnectInProgress = false;'), 2);
+    expect(macosIncompleteCleanup, contains('Disconnected(ConnectionFailure.unexpected('));
+    expect(macosIncompleteCleanup, contains('return;'));
+    expect(macosIncompleteCleanup, isNot(contains('_releaseDesktopProtectionAfterUserStop')));
+    expect(macosIncompleteCleanup, isNot(contains('_settleManualDisconnectInput')));
 
     final failureBlock = _extractFunctionBlock(cleanupBlock, 'if (!disconnectSucceeded) {');
     final secondFailureGuardStart = cleanupBlock.lastIndexOf('if (!disconnectSucceeded) {');
@@ -981,6 +934,9 @@ void main() {
       final finalFailureReturn = cleanupBlock.indexOf('return;', secondFailureGuard);
       final settleInput = cleanupBlock.indexOf('await _settleManualDisconnectInput();');
       final reconnectAvailable = cleanupBlock.indexOf('reconnect is available');
+      final releaseProtection = cleanupBlock.indexOf('if (!await _releaseDesktopProtectionAfterUserStop()) return;');
+      final resetIdle = cleanupBlock.lastIndexOf('_showIdleDuringAbort = false;');
+      final releaseLease = cleanupBlock.lastIndexOf('_manualButtonDisconnectInProgress = false;');
 
       expect(cleanupBlock, isNotEmpty);
       expect(firstDisconnect, isNonNegative);
@@ -995,11 +951,14 @@ void main() {
       expect(retryRelease, greaterThan(waitForCurrent));
       expect(secondFailureGuard, greaterThan(retryRelease));
       expect(finalFailureReturn, greaterThan(secondFailureGuard));
-      expect(settleInput, greaterThan(finalFailureReturn));
+      expect(releaseProtection, greaterThan(finalFailureReturn));
+      expect(resetIdle, greaterThan(releaseProtection));
+      expect(releaseLease, greaterThan(resetIdle));
+      expect(settleInput, greaterThan(releaseLease));
       expect(reconnectAvailable, greaterThan(settleInput));
       expect(_countOccurrences(cleanupBlock, 'if (!disconnectSucceeded) {'), 2);
-      expect(_countOccurrences(cleanupBlock, '_showIdleDuringAbort = false;'), 1);
-      expect(_countOccurrences(cleanupBlock, '_manualButtonDisconnectInProgress = false;'), 1);
+      expect(_countOccurrences(cleanupBlock, '_showIdleDuringAbort = false;'), 2);
+      expect(_countOccurrences(cleanupBlock, '_manualButtonDisconnectInProgress = false;'), 2);
     },
   );
 
@@ -1060,7 +1019,7 @@ void main() {
     expect(shouldReconnectAfterRouteWatchdogFailures(1, preserveLongLivedRoute: true, isIOS: true), isFalse);
     expect(shouldReconnectAfterRouteWatchdogFailures(2, preserveLongLivedRoute: true, isIOS: true), isTrue);
     expect(shouldReconnectAfterRouteWatchdogFailures(99, preserveLongLivedRoute: true), isFalse);
-    expect(shouldReconnectAfterRouteWatchdogFailures(99, preserveLongLivedRoute: true, isIOS: false), isFalse);
+    expect(shouldReconnectAfterRouteWatchdogFailures(99, preserveLongLivedRoute: true), isFalse);
   });
 
   test('cold attach retries a live TURNcoat route before restarting the carrier', () {
@@ -1092,25 +1051,57 @@ void main() {
     final reconnectEnd = source.indexOf('\n  Future<void> _synchronizeAndroidTerminalUserIntent', reconnectStart);
     final reconnectBlock = reconnectStart < 0 || reconnectEnd < 0 ? '' : source.substring(reconnectStart, reconnectEnd);
     expect(reconnectBlock, isNotEmpty);
+    final normalizedReconnectBlock = reconnectBlock.replaceAll(RegExp(r'\s+'), ' ');
 
-    expect(reconnectBlock, contains('ConnectionRepository? repository,'));
-    expect(reconnectBlock, contains('final connectionRepo = repository ?? _connectionRepo;'));
-    expect(reconnectBlock, contains('final result = await connectionRepo.reconnect(profile'));
-    expect(reconnectBlock, contains('await result.match((err) async {'));
-    expect(reconnectBlock, isNot(contains('result.match((err) =>')));
-    expect(reconnectBlock, isNot(contains('result.mapLeft(')));
-    expect(reconnectBlock, contains('final cleanup = await connectionRepo.disconnect().run();'));
-    expect(reconnectBlock, contains('state = AsyncError(err, StackTrace.current);'));
-
-    final lifecycleAwait = reconnectBlock.indexOf('await _singleStart.run(');
-    final cleanup = reconnectBlock.indexOf('final cleanup = await connectionRepo.disconnect().run();');
-    final terminalState = reconnectBlock.indexOf('state = AsyncError(err, StackTrace.current);');
-    expect(lifecycleAwait, isNonNegative);
-    expect(cleanup, isNonNegative);
-    expect(terminalState, isNonNegative);
-    expect(cleanup, lessThan(terminalState));
+    expect(normalizedReconnectBlock, contains('ConnectionRepository? repository,'));
+    expect(normalizedReconnectBlock, contains('final connectionRepo = repository ?? _connectionRepo;'));
+    expect(normalizedReconnectBlock, contains('final reload = switch (connectionRepo) {'));
     expect(
-      reconnectBlock.substring(lifecycleAwait),
+      normalizedReconnectBlock,
+      contains('ConnectionRepositoryImpl() when Platform.isMacOS => connectionRepo.reconnect('),
+    );
+    expect(
+      normalizedReconnectBlock,
+      contains('ConnectionRepositoryImpl() when windowsProfileReload => connectionRepo.reconnect('),
+    );
+    expect(normalizedReconnectBlock, contains('_ => connectionRepo.reconnect(profile, disableMemoryLimit),'));
+    expect(normalizedReconnectBlock, contains('final result = await reload.run();'));
+    expect(normalizedReconnectBlock, contains('await result.match((err) async {'));
+    expect(normalizedReconnectBlock, isNot(contains('result.match((err) =>')));
+    expect(normalizedReconnectBlock, isNot(contains('result.mapLeft(')));
+    expect(normalizedReconnectBlock, contains('final cleanup = await connectionRepo.disconnect().run();'));
+    expect(normalizedReconnectBlock, contains('cleanup.match('));
+    expect(normalizedReconnectBlock, contains('state = AsyncError(err, StackTrace.current);'));
+
+    final lifecycleAwait = normalizedReconnectBlock.indexOf('await _singleStart.run(');
+    final reloadSwitch = normalizedReconnectBlock.indexOf('final reload = switch (connectionRepo) {');
+    final reloadRun = normalizedReconnectBlock.indexOf('final result = await reload.run();');
+    final awaitedMatch = normalizedReconnectBlock.indexOf('await result.match((err) async {');
+    final cleanup = normalizedReconnectBlock.indexOf('final cleanup = await connectionRepo.disconnect().run();');
+    final cleanupMatch = normalizedReconnectBlock.indexOf('cleanup.match(', cleanup);
+    final terminalState = normalizedReconnectBlock.indexOf('state = AsyncError(err, StackTrace.current);');
+    final successfulCleanupOwnership = normalizedReconnectBlock.indexOf(
+      'releaseAfterRestartLease = true;',
+      cleanupMatch,
+    );
+    final endRestartLease = normalizedReconnectBlock.indexOf(
+      'await connectionRepo.endFlutterRestart(restartLease);',
+      terminalState,
+    );
+    final androidRelease = normalizedReconnectBlock.indexOf('if (releaseAfterRestartLease && Platform.isAndroid)');
+    expect(lifecycleAwait, isNonNegative);
+    expect(reloadSwitch, greaterThan(lifecycleAwait));
+    expect(reloadRun, greaterThan(reloadSwitch));
+    expect(awaitedMatch, greaterThan(reloadRun));
+    expect(cleanup, isNonNegative);
+    expect(cleanupMatch, greaterThan(cleanup));
+    expect(successfulCleanupOwnership, greaterThan(cleanupMatch));
+    expect(terminalState, isNonNegative);
+    expect(terminalState, greaterThan(cleanupMatch));
+    expect(endRestartLease, greaterThan(terminalState));
+    expect(androidRelease, greaterThan(endRestartLease));
+    expect(
+      normalizedReconnectBlock.substring(lifecycleAwait),
       isNot(contains('ref.read(')),
       reason: 'reconnect must use captured dependencies after the lifecycle operation begins',
     );
@@ -1441,4 +1432,27 @@ void main() {
     expect(connectThrottled, isNot(contains('state = AsyncError(err, StackTrace.current);')));
     expect(connectThrottled, isNot(contains('ref.read(')));
   });
+}
+
+final class _GateTask {
+  _GateTask(this.label, this.events);
+
+  final String label;
+  final List<String> events;
+  final started = Completer<void>();
+  final _released = Completer<void>();
+
+  Future<void> run() async {
+    events.add('$label:start');
+    started.complete();
+    try {
+      await _released.future;
+    } finally {
+      events.add('$label:finally');
+    }
+  }
+
+  void release() {
+    if (!_released.isCompleted) _released.complete();
+  }
 }

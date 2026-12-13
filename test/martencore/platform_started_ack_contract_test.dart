@@ -80,7 +80,7 @@ void main() {
     final nonAndroidBranch = blockAfter(verification, androidCondition.end + nonAndroidElse!.start);
 
     expect(androidBranch, contains('singbox.notifyBackgroundStarted()'));
-    expect(androidBranch, contains('Android VPN data plane did not become ready'));
+    expect(androidBranch, contains('VPN data plane did not become ready'));
     expect(androidBranch, isNot(contains('_probeSelectedRouteHealth')));
     expect(androidBranch, isNot(contains('selectedUrlTestDelaySnapshot')));
     expect(nonAndroidBranch, contains('_probeSelectedRouteHealth()'));
@@ -94,15 +94,17 @@ void main() {
     final source = await File('lib/features/connection/data/connection_repository.dart').readAsString();
     final startup = functionBody(source, 'TaskEither<ConnectionFailure, Unit> _withPreparedConfig(');
     const acknowledgement = 'final platformAccepted = await singbox.notifyBackgroundStarted();';
-    const reject = 'throw const ConnectionFailure.unexpected("Android VPN data plane did not become ready");';
+    const rejection = 'if (!platformAccepted) {';
 
     final acknowledgementOffset = startup.lastIndexOf(acknowledgement);
-    final rejectOffset = startup.indexOf(reject, acknowledgementOffset);
+    final rejectionOffset = startup.indexOf(rejection, acknowledgementOffset);
+    final rejectionBlock = blockAfter(startup, rejectionOffset);
     final promotionOffset = startup.indexOf('_setStartupRouteReady(true)', acknowledgementOffset);
 
     expect(acknowledgementOffset, greaterThanOrEqualTo(0));
-    expect(rejectOffset, greaterThan(acknowledgementOffset));
-    expect(promotionOffset, greaterThan(rejectOffset));
+    expect(rejectionOffset, greaterThan(acknowledgementOffset));
+    expect(rejectionBlock, contains('throw const ConnectionFailure.unexpected('));
+    expect(promotionOffset, greaterThan(rejectionOffset + rejectionBlock.length));
   });
 }
 

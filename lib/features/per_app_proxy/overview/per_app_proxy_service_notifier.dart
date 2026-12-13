@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:installed_apps/index.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/utils/ui_idle_gate.dart';
 import 'package:marten/features/per_app_proxy/data/selected_data_provider.dart';
@@ -36,16 +35,13 @@ class PerAppProxyService extends _$PerAppProxyService {
     if (!await idle.ready) return;
     if (disposed) return;
 
-    final phonePkgs = (await InstalledApps.getInstalledApps(false)).map((e) => e.packageName).toSet();
-    if (disposed) return;
-
     _includeSubscription = ref
         .read(appProxyDataSourceProvider)
-        .watchActivePackages(phonePkgs: phonePkgs, mode: AppProxyMode.include)
+        .watchActivePackages(mode: AppProxyMode.include)
         .listen((pkgs) => ref.read(Preferences.includeApps.notifier).update(pkgs));
     _excludeSubscription = ref
         .read(appProxyDataSourceProvider)
-        .watchActivePackages(phonePkgs: phonePkgs, mode: AppProxyMode.exclude)
+        .watchActivePackages(mode: AppProxyMode.exclude)
         .listen((pkgs) => ref.read(Preferences.excludeApps.notifier).update(pkgs));
 
     _timer = Timer.periodic(const Duration(days: 1), (_) async => await _autoSelectionUpdate());

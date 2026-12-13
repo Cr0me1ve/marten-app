@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -10,21 +11,30 @@ import 'package:marten/core/analytics/analytics_controller.dart';
 import 'package:marten/core/analytics/analytics_logger.dart';
 import 'package:marten/core/haptic/haptic_service.dart';
 import 'package:marten/core/localization/translations.dart';
+import 'package:marten/core/network/macos_vpn_protection.dart';
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
+import 'package:marten/core/network/windows_vpn_protection.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
+import 'package:marten/core/preferences/preferences_provider.dart';
 import 'package:marten/core/router/dialog/dialog_notifier.dart';
 import 'package:marten/core/utils/preferences_utils.dart';
+import 'package:marten/features/auto_start/notifier/desktop_startup_route.dart';
 import 'package:marten/features/captcha/data/captcha_notifier.dart';
 import 'package:marten/features/connection/data/connection_data_providers.dart';
 import 'package:marten/features/connection/data/connection_repository.dart';
+import 'package:marten/features/connection/data/continuity_preference_store.dart';
+import 'package:marten/features/connection/data/desktop_route_recovery.dart';
 import 'package:marten/features/connection/data/turncoat_liveness_notifier.dart';
 import 'package:marten/features/connection/model/connection_failure.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
+import 'package:marten/features/profile/data/profile_data_providers.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
 import 'package:marten/features/profile/notifier/background_profiles_update.dart';
 import 'package:marten/features/profile/notifier/subscription_push_refresh.dart';
+import 'package:marten/features/settings/data/config_option_repository.dart';
+import 'package:marten/martencore/marten_core_service_provider.dart';
 import 'package:marten/singbox/model/core_status.dart';
 import 'package:marten/utils/utils.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -77,8 +87,28 @@ bool _sameRuntimeRelevantProfileFields(ProfileEntity? previous, ProfileEntity? n
     previous.runtimeType == next.runtimeType &&
     previous.id == next.id &&
     previous.active == next.active &&
-    previous.name == next.name &&
-    previous.profileOverride == next.profileOverride;
+    _sameRuntimeOverrides(previous.profileOverride, next.profileOverride);
+
+bool _sameRuntimeOverrides(String? previous, String? next) {
+  if (previous == next) return true;
+  Object? canonical(Object? value) {
+    if (value is Map<String, dynamic>) {
+      final keys = value.keys.toList()..sort();
+      return {for (final key in keys) key: canonical(value[key])};
+    }
+    if (value is List) return value.map(canonical).toList();
+    return value;
+  }
+
+  try {
+    final left = jsonDecode(previous == null || previous.isEmpty ? '{}' : previous);
+    final right = jsonDecode(next == null || next.isEmpty ? '{}' : next);
+    if (left is! Map || right is! Map) return false;
+    return jsonEncode(canonical(left)) == jsonEncode(canonical(right));
+  } catch (_) {
+    return false;
+  }
+}
 
 enum NativeSatisfiedConnectResolution { satisfied, connectRequired, cancelled, transportFailure }
 
@@ -93,6 +123,7 @@ NativeSatisfiedConnectResolution nativeSatisfiedConnectResolutionFromPlatform(Ob
 class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   static const _nativeConnectRequestsChannel = EventChannel('app.marten.client/connect.requests', JSONMethodCodec());
   static const _nativeConnectRequestAcksChannel = MethodChannel('app.marten.client/connect.requests.ack');
+  static const _macosNetworkChannel = EventChannel('app.marten.client/desktop_vpn.network');
   static const List<Duration> _autoReconnectDelays = [
     Duration.zero,
     Duration(seconds: 5),
@@ -109,6 +140,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   static const _iosStableRouteWatchdogInterval = Duration(minutes: 5);
   static const _iosStableBackgroundRouteWatchdogInterval = Duration(minutes: 30);
   static const _routeWatchdogRetryDelay = Duration(seconds: 10);
+  static const _desktopRouteRecoveryRetryDelay = Duration(seconds: 2);
   static const _turncoatRouteWatchdogRetryDelay = Duration(seconds: 30);
   static const _routeWatchdogResumeDelay = Duration(seconds: 3);
   static const _turncoatRouteWatchdogResumeDelay = Duration(seconds: 15);
@@ -122,19 +154,31 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   Timer? _existingStartedRouteVerificationRetryTimer;
   int _autoReconnectAttempt = 0;
   int _routeWatchdogFailures = 0;
+  int _routeWatchdogRevision = 0;
   int _existingStartedRouteVerificationFailures = 0;
   bool _nextRouteWatchdogCheckRequiresFreshRoute = false;
   bool _manualDisconnectRequested = false;
   bool _autoReconnectPending = false;
   bool _autoReconnectRunning = false;
   bool _routeWatchdogRunning = false;
+  int? _desktopRouteRecoveryGeneration;
+  bool? _macosNetworkUsable;
+  bool _macosPathRecheckPending = false;
+  bool _macosRecoveryWaiting = false;
+  bool _macosRecoverySignalled = false;
   bool _startupRouteVerificationRunning = false;
   bool _awaitingAndroidAuthoritativeRecoveryStatus = false;
   bool _manualConnectPending = false;
+  bool _windowsProfileReloadPending = false;
+  bool _windowsSessionAccepted = false;
+  Future<void>? _windowsManualStop;
+  bool _desktopStartupAttempted = false;
   bool _manualButtonDisconnectInProgress = false;
+  bool _continuityPreferenceChanging = false;
   bool _manualDisconnectInputSettling = false;
   bool _showIdleDuringAbort = false;
   ConnectionFailure? _lastSilentAutoReconnectFailure;
+  ({DesktopStartupRoute route, bool atStartup})? _pendingDesktopConnect;
   int _abortToken = 0;
   int _connectIntentGeneration = 0;
   int _activeProfileChangeRevision = 0;
@@ -150,9 +194,24 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   int? _nativeConnectRequestIntentGeneration;
   int? _nativeConnectRequestAckInFlightHandoffId;
 
+  @visibleForTesting
+  bool get usesWindowsVpnLifecycle => Platform.isWindows;
+
+  bool get _hasWindowsRecoveryIntent =>
+      usesWindowsVpnLifecycle &&
+      (_windowsSessionAccepted || _pendingDesktopConnect != null) &&
+      !_manualDisconnectRequested;
+
   @override
   Stream<ConnectionStatus> build() async* {
     ref.onDispose(() {
+      _destinationBypassRevision++;
+      _destinationBypassPending = false;
+      if (usesWindowsVpnLifecycle) {
+        _windowsSessionAccepted = false;
+        _autoReconnectRunning = false;
+        ++_connectIntentGeneration;
+      }
       _cancelAutoReconnect();
       _stopRouteWatchdog();
       _cancelExistingStartedRouteVerificationRetry();
@@ -164,6 +223,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       _androidPlatformTransitionEgressEpoch = null;
     });
     _installNativeConnectRequestListener();
+    _listenForMacosRecovery();
     _adoptBootstrapAndroidEgressSeal();
 
     if (PlatformUtils.isMobile) {
@@ -198,6 +258,9 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       _handleAutoReconnectTransition(previousStatus, nextStatus);
       _handleRouteWatchdogTransition(nextStatus);
       _handleStartupRouteVerification(nextStatus);
+      if (_destinationBypassPending && (nextStatus is Connected || nextStatus is Disconnected)) {
+        unawaited(_handleDestinationBypassChange());
+      }
       _tryExecutePendingNativeConnectRequest(nextStatus);
       if (Platform.isAndroid) {
         if (nextStatus is Connected) {
@@ -223,13 +286,15 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         }
         unawaited(_syncNativeResumeConfigWhenIdle());
       }
-      if (shouldResetTransientConnectionFeatures(
-        previousStatus,
-        nextStatus,
-        operationInProgress: _singleStart.isRunning,
-        manualDisconnectRequested: _manualDisconnectRequested,
-        showIdleDuringAbort: _showIdleDuringAbort,
-      )) {
+      if (!_macosPathRecheckPending &&
+          _desktopRouteRecoveryGeneration == null &&
+          shouldResetTransientConnectionFeatures(
+            previousStatus,
+            nextStatus,
+            operationInProgress: _singleStart.isRunning,
+            manualDisconnectRequested: _manualDisconnectRequested,
+            showIdleDuringAbort: _showIdleDuringAbort,
+          )) {
         ref.read(turncoatLivenessNotifierProvider.notifier).reset();
         ref.read(captchaNotifierProvider.notifier).reset();
       }
@@ -248,6 +313,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     });
 
     ref.listen(activeProfileProvider.select((value) => value.asData?.value), (previous, next) {
+      if (previous != next) _destinationBypassRevision++;
       // Capture provider-backed dependencies before the first async gap. Core
       // replacement used to rebuild this notifier through a restart signal;
       // reading ref from that outdated build triggered the fatal reported by
@@ -262,12 +328,26 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       if (previous == next) return;
       unawaited(_syncNativeResumeConfigWhenIdle());
     });
+    ref.listen(ConfigOptions.bypassDomains, (previous, next) {
+      if (previous != next) unawaited(_handleDestinationBypassChange());
+    });
+    ref.listen(ConfigOptions.bypassIpCidrs, (previous, next) {
+      if (previous != next) unawaited(_handleDestinationBypassChange());
+    });
+    ref.listen(ConfigOptions.singboxConfigOptions.select((options) => options.bypassProcessPaths), (previous, next) {
+      if (previous != next) unawaited(_handleDestinationBypassChange());
+    });
     ref.listen(turncoatLivenessNotifierProvider.select((value) => value.timedOut), (previous, next) {
       if (previous == true || next != true) return;
       unawaited(_handleTurncoatConnectTimeout());
     });
     yield* _connectionRepo.watchConnectionStatus().map(_visibleConnectionStatus).doOnData((event) {
-      if (event case Disconnected(connectionFailure: final _?) when PlatformUtils.isDesktop) {
+      if (event case Disconnected(connectionFailure: final _?)
+          when PlatformUtils.isDesktop &&
+              !Platform.isMacOS &&
+              !_hasWindowsRecoveryIntent &&
+              _desktopRouteRecoveryGeneration == null &&
+              !(Platform.isLinux && (state.valueOrNull is Connected || state.valueOrNull is Disconnecting))) {
         ref.read(Preferences.startedByUser.notifier).update(false);
       }
       loggy.info("connection status: ${event.format()}");
@@ -275,6 +355,85 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   ConnectionRepository get _connectionRepo => ref.read(connectionRepositoryProvider);
+
+  void _listenForMacosRecovery() {
+    if (usesWindowsVpnLifecycle || !Platform.isMacOS) return;
+    final network = _macosNetworkChannel.receiveBroadcastStream().whereType<bool>().listen(
+      _handleMacosNetworkAvailability,
+      onError: (Object _) => loggy.warning('macOS network change notifications are unavailable'),
+    );
+    final cleanup = ref.read(martenCoreServiceProvider).core.macosCleanupCompleted.listen((_) {
+      _signalMacosRecovery();
+    });
+    ref.onDispose(() {
+      unawaited(network.cancel());
+      unawaited(cleanup.cancel());
+    });
+  }
+
+  bool get _macosCleanupPending => ref.read(martenCoreServiceProvider).core.macosCleanupPending;
+
+  void _handleMacosNetworkAvailability(bool usable) {
+    final previous = _macosNetworkUsable;
+    _macosNetworkUsable = usable;
+    if (_manualDisconnectRequested || !ref.read(Preferences.startedByUser)) return;
+    if (_desktopRouteRecoveryGeneration != null) {
+      ++_routeWatchdogRevision;
+      _routeWatchdogTimer?.cancel();
+      _routeWatchdogTimer = null;
+      if (usable && !_routeWatchdogRunning) _scheduleRouteWatchdogCheck(Duration.zero);
+      return;
+    }
+    if (!usable && (_autoReconnectPending || _autoReconnectRunning)) {
+      _parkMacosRecovery();
+    }
+
+    final connected = state.valueOrNull is Connected;
+    if (_macosPathRecheckPending || (connected && (!usable || previous != null))) {
+      _macosPathRecheckPending = true;
+      _stopRouteWatchdog();
+      if (connected) state = const AsyncData(Connecting());
+    }
+    if (usable) _signalMacosRecovery();
+  }
+
+  void _signalMacosRecovery() {
+    if (_manualDisconnectRequested || !ref.read(Preferences.startedByUser)) return;
+    _macosRecoverySignalled = true;
+    _resumeMacosRecovery();
+  }
+
+  void _resumeMacosRecovery() {
+    if (!_macosRecoverySignalled || _autoReconnectRunning || _singleStart.isRunning) return;
+    _macosRecoverySignalled = false;
+    if (!shouldResumeMacosAutomaticConnection(
+      pending: _macosRecoveryWaiting || _macosPathRecheckPending,
+      networkUsable: _macosNetworkUsable != false,
+      cleanupPending: _macosCleanupPending,
+      startedByUser: ref.read(Preferences.startedByUser),
+      manualDisconnectRequested: _manualDisconnectRequested,
+    )) {
+      return;
+    }
+    if (_macosPathRecheckPending && _connectionRepo.isCoreStartedSnapshot) {
+      _macosRecoveryWaiting = false;
+      _macosPathRecheckPending = true;
+      if (!_routeWatchdogRunning) _scheduleRouteWatchdogCheck(Duration.zero, requireFreshRoute: true);
+      return;
+    }
+    _macosPathRecheckPending = false;
+    _macosRecoveryWaiting = false;
+    _autoReconnectAttempt = 0;
+    _scheduleAutoReconnect();
+  }
+
+  void _parkMacosRecovery() {
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+    _autoReconnectPending = false;
+    _macosRecoveryWaiting = true;
+    state = const AsyncData(Connecting());
+  }
 
   void _installNativeConnectRequestListener() {
     if (!Platform.isAndroid || _nativeConnectRequestsSubscription != null) return;
@@ -491,7 +650,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   void checkRouteAfterResume() {
     final status = state.valueOrNull;
     if (status is Connected) {
-      if (_flutterOwnsAutomaticRecovery) {
+      if (_flutterOwnsAutomaticRecovery && !Platform.isMacOS) {
         _scheduleRouteWatchdogCheck(_routeWatchdogResumeDelayForCurrentRoute(), requireFreshRoute: true);
       }
       return;
@@ -519,11 +678,81 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
   }
 
+  Future<void> connectAtDesktopStartup() async {
+    if (!PlatformUtils.isDesktop || _desktopStartupAttempted) return;
+    _desktopStartupAttempted = true;
+    final generation = _connectIntentGeneration;
+    bool canStart() =>
+        generation == 0 &&
+        _connectIntentGeneration == generation &&
+        !_manualDisconnectRequested &&
+        !_singleStart.isRunning &&
+        ref.read(Preferences.desktopAutoConnect);
+    if (!canStart()) return;
+    final saved = _readVerifiedDesktopRoute();
+    if (saved == null) return;
+    final status = await future;
+    if (status is! Disconnected || !canStart()) return;
+    final profileRepo = await ref.read(profileRepositoryProvider.future);
+    final savedProfile = (await profileRepo.getById(saved.profileId).run()).getOrElse((_) => null);
+    if (savedProfile == null || !canStart()) return;
+    if (!savedProfile.active) {
+      final activation = await profileRepo.setAsActive(savedProfile.id).run();
+      if (activation.isLeft() || !canStart()) return;
+    }
+    await _connect(desktopStartupRoute: saved, desktopProfile: savedProfile);
+  }
+
+  DesktopStartupRoute? _readVerifiedDesktopRoute() => DesktopStartupRoute.fromPreference(
+    ref.read(sharedPreferencesProvider).requireValue.getStringList(lastDesktopRoutePreference),
+  );
+
   Future<void> toggleConnection() async {
     if (state case AsyncError()) {
       await executeManualCommand(ManualConnectionCommand.connect);
     } else if (state case AsyncData(:final value)) {
       await executeManualCommand(manualConnectionCommandForStatus(value));
+    }
+  }
+
+  /// A mode change is a terminal Stop followed by a new future plan, never a
+  /// mutation of a protected carrier already owned by the native service.
+  Future<ContinuityPreference> changeContinuityPreference(bool enabled) async {
+    if (_continuityPreferenceChanging) throw StateError('connection preference update in progress');
+    _continuityPreferenceChanging = true;
+    var stopped = false;
+    try {
+      ++_abortToken;
+      _cancelPendingNativeConnectRequestForTerminalStop();
+      _markManualDisconnect();
+      _singleStart.cancel();
+      _manualConnectPending = false;
+      _showIdleDuringAbort = false;
+      _manualButtonDisconnectInProgress = true;
+      _resetTransientConnectionFeatures();
+      state = const AsyncData(Disconnecting());
+      await ref.read(Preferences.startedByUser.notifier).update(false);
+      stopped = await _disconnect(showError: false);
+      await _singleStart.waitForCurrent();
+      if (!stopped) throw const ConnectionFailure.unexpected('connection stop did not complete');
+      final preference = await ContinuityPreferenceStore(ref.read(profilePathResolverProvider)).update(
+        enabled,
+        beforeCommit: () async {
+          if (Platform.isAndroid && !await ref.read(nativeResumeConfigPublisherProvider).clear()) {
+            throw const ConnectionFailure.unexpected('native resume snapshot was not cleared');
+          }
+        },
+      );
+      final profile = await ref.read(activeProfileProvider.future);
+      final result = await _connectionRepo.syncNativeResumeConfig(profile).run();
+      result.match((error) => loggy.warning('mode changed; future native plan is unavailable', error), (_) {});
+      return preference;
+    } finally {
+      _continuityPreferenceChanging = false;
+      if (stopped) {
+        _manualButtonDisconnectInProgress = false;
+        state = const AsyncData(Disconnected());
+      }
     }
   }
 
@@ -534,11 +763,16 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     int? connectIntentGeneration,
     Future<int?> Function()? onConnectTransitionSealed,
   }) async {
+    if (_continuityPreferenceChanging) return;
     final currentStatus = state.valueOrNull;
     final commandIsValid = currentStatus != null && canExecuteManualConnectionCommand(command, currentStatus);
     final canRecoverFromError = command == ManualConnectionCommand.connect && state is AsyncError<ConnectionStatus>;
     final serviceOwnedNativeConnect = command == ManualConnectionCommand.connect && nativeServiceConfirmedInactive;
-    if (!commandIsValid && !canRecoverFromError && !serviceOwnedNativeConnect) {
+    final windowsStopWithRetainedIntent =
+        usesWindowsVpnLifecycle &&
+        command != ManualConnectionCommand.connect &&
+        (_windowsManualStop != null || _windowsSessionAccepted || windowsVpnProtection.requiresProxy);
+    if (!commandIsValid && !canRecoverFromError && !serviceOwnedNativeConnect && !windowsStopWithRetainedIntent) {
       loggy.debug("stale manual $command ignored for current status $currentStatus");
       return;
     }
@@ -565,6 +799,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   Future<void> _stopFromManualCommand(ConnectionStatus? currentStatus) async {
+    if (usesWindowsVpnLifecycle) {
+      await _stopWindowsSession();
+      return;
+    }
     if (currentStatus is Connected || currentStatus is Connecting) {
       // A captured Stop supersedes every older platform-originated Connect
       // before the first await. Android cancels the retained bridge owner when
@@ -573,11 +811,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
     switch (currentStatus) {
       case Connecting():
-        _abortConnectionImmediately();
+        await _abortConnectionImmediately();
       case Connected() when _singleStart.isRunning:
         // A lifecycle stream must never expose Connected before the startup
         // operation finishes, but a stop gesture still wins if one does.
-        _abortConnectionImmediately();
+        await _abortConnectionImmediately();
       case Connected():
         await _disconnectFromManualCommand();
       case Disconnecting() || Disconnected() || null:
@@ -606,6 +844,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
           _markManualDisconnect();
           await ref.read(Preferences.startedByUser.notifier).update(false);
           disconnectSucceeded = await _disconnect();
+          if (disconnectSucceeded) disconnectSucceeded = await _releaseDesktopProtectionAfterUserStop();
         },
         onIgnored: () {
           loggy.debug("disconnect called while another connect/disconnect is still running, ignoring");
@@ -656,7 +895,13 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         loggy.info('active profile metadata updated; keeping the verified connection');
         return;
       } else {
-        await reconnect(next, repository: connectionRepo, waitForCurrent: true, supersedeQueued: true);
+        await reconnect(
+          next,
+          repository: connectionRepo,
+          waitForCurrent: true,
+          supersedeQueued: true,
+          profileRefresh: previous.id == next?.id,
+        );
       }
     }
     if (revision != _activeProfileChangeRevision) return;
@@ -668,6 +913,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     ConnectionRepository? repository,
     bool waitForCurrent = false,
     bool supersedeQueued = false,
+    bool profileRefresh = false,
   }) async {
     if (state case AsyncData(:final value) when value == const Connected()) {
       final connectionRepo = repository ?? _connectionRepo;
@@ -676,6 +922,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       final dialogNotifier = ref.read(dialogNotifierProvider.notifier);
       final translationsFuture = ref.read(translationsProvider.future);
       if (profile == null) {
+        if (_hasWindowsRecoveryIntent) {
+          _scheduleAutoReconnect();
+          return;
+        }
         loggy.info("no active profile, disconnecting");
         await _singleStart.run(
           () async {
@@ -693,14 +943,21 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         return;
       }
       loggy.info("active profile changed, reconnecting");
+      final intentGeneration = _connectIntentGeneration;
+      final abortToken = _abortToken;
+      bool profileReconnectIsCurrent() =>
+          !(usesWindowsVpnLifecycle || Platform.isMacOS) ||
+          (intentGeneration == _connectIntentGeneration && abortToken == _abortToken && !_manualDisconnectRequested);
       await _singleStart.run(
         () async {
+          if (!profileReconnectIsCurrent()) return;
           // Unlike a fresh Connect, a profile restart can be rejected before
           // Flutter receives a restart lease. Retain this exact seal for the
           // authoritative platform status before awaiting the drain: a native
           // Stop may publish Disconnected during either await, and that event
           // must release this epoch rather than an older transition's epoch.
           final egressSeal = _sealAndroidOrdinaryNetworking('profile reconnect');
+          state = const AsyncData(Connecting());
           final egressEpoch = Platform.isAndroid ? _androidEgressEpoch : null;
           if (Platform.isAndroid) {
             _androidPlatformTransitionEgressEpoch = egressEpoch;
@@ -718,10 +975,16 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
             }
             return;
           }
+          if (!profileReconnectIsCurrent()) {
+            await connectionRepo.endFlutterRestart(restartLease);
+            return;
+          }
           _manualDisconnectRequested = false;
           _showIdleDuringAbort = false;
           _cancelAutoReconnect();
           var releaseAfterRestartLease = false;
+          final windowsProfileReload =
+              Platform.isWindows && profileRefresh && connectionRepo is ConnectionRepositoryImpl;
           try {
             if (!await connectionRepo.validateFlutterRestart(restartLease)) {
               loggy.info("Flutter restart lease was invalidated by terminal native Stop");
@@ -729,9 +992,55 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
               releaseAfterRestartLease = state.valueOrNull is Disconnected;
               return;
             }
-            final result = await connectionRepo.reconnect(profile, disableMemoryLimit).run();
+            if (!profileReconnectIsCurrent()) return;
+            _windowsProfileReloadPending = windowsProfileReload;
+            final reload = switch (connectionRepo) {
+              ConnectionRepositoryImpl() when Platform.isMacOS => connectionRepo.reconnect(
+                profile,
+                disableMemoryLimit,
+                onPreparedDesktopRoute: (route) {
+                  if (profileReconnectIsCurrent()) _pendingDesktopConnect = (route: route, atStartup: false);
+                },
+              ),
+              ConnectionRepositoryImpl() when windowsProfileReload => connectionRepo.reconnect(
+                profile,
+                disableMemoryLimit,
+                retryWindowsRoute: true,
+              ),
+              _ => connectionRepo.reconnect(profile, disableMemoryLimit),
+            };
+            final result = await reload.run();
+            if (!profileReconnectIsCurrent()) return;
             await result.match((err) async {
+              if (err.isCancellation) {
+                loggy.info('profile restart completed under authoritative native lifecycle');
+                if (_hasWindowsRecoveryIntent) _scheduleAutoReconnect();
+                await _synchronizeAndroidTerminalUserIntent(repository: connectionRepo);
+                releaseAfterRestartLease = state.valueOrNull is Disconnected;
+                return;
+              }
               loggy.warning("error reconnecting", err);
+              if (windowsProfileReload &&
+                  connectionRepo.hasVerifiedRuntime &&
+                  !_manualDisconnectRequested &&
+                  windowsVpnProtection.refresh() &&
+                  windowsVpnProtection.isArmed) {
+                // Preparing a refresh can fail before the live owner changes.
+                // Keep using that verified route and report the failed update.
+                state = const AsyncData(Connected());
+                final translations = await translationsFuture;
+                if (!_manualDisconnectRequested) await dialogNotifier.showCustomAlertFromErr(err.present(translations));
+                return;
+              }
+              if (_hasWindowsRecoveryIntent) {
+                _scheduleAutoReconnect();
+                return;
+              }
+              if (Platform.isMacOS && _pendingDesktopConnect != null && isRetryableDesktopConnectionFailure(err)) {
+                _scheduleAutoReconnect();
+                return;
+              }
+              if (Platform.isMacOS) _cancelAutoReconnect();
               await startedByUserNotifier.update(false);
               final cleanup = await connectionRepo.disconnect().run();
               cleanup.match(
@@ -747,6 +1056,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
               await dialogNotifier.showCustomAlertFromErr(err.present(translations));
             }, (_) => _admitAndroidOrdinaryNetworking(egressEpoch));
           } finally {
+            if (windowsProfileReload) _windowsProfileReloadPending = false;
             await connectionRepo.endFlutterRestart(restartLease);
             if (releaseAfterRestartLease && Platform.isAndroid) {
               if (_androidPlatformTransitionEgressEpoch == egressEpoch) {
@@ -763,6 +1073,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         supersedeQueued: supersedeQueued,
         onSuperseded: () => loggy.debug("superseded queued profile reconnect"),
       );
+      if (Platform.isMacOS) _resumeMacosRecovery();
     }
   }
 
@@ -784,14 +1095,77 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   Future<void> abortConnection() async {
+    if (usesWindowsVpnLifecycle && (_windowsManualStop != null || _windowsSessionAccepted)) {
+      await _stopWindowsSession();
+      return;
+    }
     final currentStatus = state.valueOrNull;
-    if (currentStatus is! Connected && currentStatus is! Connecting) return;
+    if (currentStatus is! Connected && currentStatus is! Connecting) {
+      if (windowsVpnProtection.requiresProxy || macosVpnProtection.canDisableProtection) {
+        await disconnectDesktopProtection();
+      }
+      return;
+    }
     loggy.debug("aborting connection");
     await _stopFromManualCommand(currentStatus);
   }
 
+  /// Also available after a crash/failed Connect, without a selected profile.
+  /// Automatic cleanup never calls this explicit-user release path.
+  Future<void> disconnectDesktopProtection() async {
+    if (usesWindowsVpnLifecycle) {
+      await _stopWindowsSession();
+    } else if (Platform.isMacOS) {
+      await _disconnectFromManualCommand();
+    }
+  }
+
+  Future<bool> _releaseDesktopProtectionAfterUserStop() async {
+    if (!usesWindowsVpnLifecycle && !Platform.isMacOS) return true;
+    final released = await ref.read(martenCoreServiceProvider).releaseVpnProtection();
+    if (!released) {
+      loggy.warning('Desktop VPN protection release could not be confirmed');
+      state = const AsyncData(Disconnected(ConnectionFailure.unexpected('VPN protection could not be released')));
+      final dialog = ref.read(dialogNotifierProvider.notifier);
+      final translations = ref.read(translationsProvider.future);
+      unawaited(translations.then((t) => dialog.showCustomAlert(message: t.connection.protectionReleaseFailed)));
+    }
+    return released;
+  }
+
   final _singleStart = SingleCall();
   final _nativeResumeConfigSync = SingleCall();
+  int _destinationBypassRevision = 0;
+  bool _destinationBypassPending = false;
+
+  Future<void> _handleDestinationBypassChange() async {
+    _destinationBypassPending = true;
+    final revision = ++_destinationBypassRevision;
+    final repository = _connectionRepo;
+    try {
+      // Settings saved during startup/restart wait for that exact command;
+      // they are not discarded by the general options UI's short throttle.
+      await _singleStart.waitForCurrent();
+      if (revision != _destinationBypassRevision) return;
+      final profile = await ref.read(activeProfileProvider.future);
+      if (revision != _destinationBypassRevision) return;
+      if (state.valueOrNull is Connected && !_manualDisconnectRequested && profile != null) {
+        final matches = await repository.matchesActiveRuntimeConfig(profile);
+        if (revision != _destinationBypassRevision || state.valueOrNull is! Connected || _manualDisconnectRequested) {
+          return;
+        }
+        _destinationBypassPending = false;
+        if (!matches) await reconnect(profile, repository: repository);
+      } else if (state.valueOrNull is Disconnected) {
+        _destinationBypassPending = false;
+        await _syncNativeResumeConfigWhenIdle(repository: repository, activeProfileFuture: Future.value(profile));
+      }
+    } catch (_) {
+      // Keep an unavailable snapshot closed. A later explicit Connect rebuilds
+      // the policy from persisted preferences and the current profile.
+      if (revision == _destinationBypassRevision) loggy.warning('could not apply destination bypass settings');
+    }
+  }
 
   Future<void> _syncNativeResumeConfigWhenIdle({
     ConnectionRepository? repository,
@@ -823,10 +1197,16 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     bool nativeServiceConfirmedInactive = false,
     int? connectIntentGeneration,
     Future<int?> Function()? onConnectTransitionSealed,
+    DesktopStartupRoute? desktopStartupRoute,
+    ProfileEntity? desktopProfile,
+    DesktopStartupRoute? desktopRecoveryRoute,
   }) async {
+    if (_continuityPreferenceChanging || _windowsManualStop != null) return false;
     final attemptIntentGeneration = connectIntentGeneration ?? ++_connectIntentGeneration;
     final connectionRepo = _connectionRepo;
-    final activeProfileFuture = ref.read(activeProfileProvider.future);
+    final activeProfileFuture = desktopProfile == null
+        ? ref.read(activeProfileProvider.future)
+        : Future.value(desktopProfile);
     final startedByUserNotifier = ref.read(Preferences.startedByUser.notifier);
     final disableMemoryLimit = ref.read(Preferences.disableMemoryLimit);
     final analyticsController = ref.read(analyticsControllerProvider.notifier);
@@ -855,6 +1235,13 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         }
 
         try {
+          if (silent && usesWindowsVpnLifecycle) {
+            // A stopped status can outlive an incomplete native close.
+            // Join the previous owner before admitting another start.
+            final stopped = await _disconnect(showError: false, repository: connectionRepo);
+            if (!stopped || !_hasWindowsRecoveryIntent || attemptIntentGeneration != _connectIntentGeneration) return;
+            _autoReconnectPending = false;
+          }
           final attempted = await _connectThrottled(
             connectionRepo: connectionRepo,
             activeProfileFuture: activeProfileFuture,
@@ -865,6 +1252,8 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
             requestToken: requestToken,
             connectIntentGeneration: attemptIntentGeneration,
             onConnectTransitionSealed: onConnectTransitionSealed,
+            desktopStartupRoute: desktopStartupRoute,
+            desktopRecoveryRoute: desktopRecoveryRoute,
             onUserVisibleFailure: (failure) {
               failureForPresentation = failure;
             },
@@ -884,7 +1273,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
                 currentGeneration: _connectIntentGeneration,
               )) {
             _manualConnectPending = false;
-            if (state.valueOrNull is Connecting && !connectionRepo.isCoreStartedSnapshot) {
+            if (state.valueOrNull is Connecting &&
+                !connectionRepo.isCoreStartedSnapshot &&
+                !_autoReconnectPending &&
+                !_macosRecoveryWaiting) {
               loggy.warning("connect operation ended without a running core; publishing terminal disconnected state");
               state = const AsyncData(Disconnected());
             }
@@ -900,6 +1292,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         loggy.debug('superseded queued native connect handoff');
       },
     );
+    if (Platform.isMacOS) _resumeMacosRecovery();
     final terminalFailure = failureForPresentation;
     if (terminalFailure != null) {
       // Error presentation belongs to the UI, not to the process-wide VPN
@@ -928,6 +1321,8 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     int? requestToken,
     required int connectIntentGeneration,
     Future<int?> Function()? onConnectTransitionSealed,
+    DesktopStartupRoute? desktopStartupRoute,
+    DesktopStartupRoute? desktopRecoveryRoute,
     required void Function(ConnectionFailure) onUserVisibleFailure,
   }) async {
     bool intentIsCurrent() =>
@@ -1045,10 +1440,29 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
               return admissionEpoch;
             }, (err, stackTrace) => ConnectionFailure.unexpected(err, stackTrace)),
           )
-          .flatMap(
-            (admissionEpoch) =>
-                connectionRepo.connect(activeProfile, disableMemoryLimit, androidVpnStartEpoch: admissionEpoch),
-          )
+          .flatMap((admissionEpoch) {
+            if (usesWindowsVpnLifecycle && !intentIsCurrent()) {
+              return TaskEither.left(const ConnectionFailure.unexpected('VPN start was superseded by Stop'));
+            }
+            final exactDesktop = usesWindowsVpnLifecycle || Platform.isMacOS;
+            if ((exactDesktop || desktopStartupRoute != null || desktopRecoveryRoute != null) &&
+                connectionRepo is ConnectionRepositoryImpl) {
+              return connectionRepo.connect(
+                activeProfile,
+                disableMemoryLimit,
+                desktopStartupRoute: desktopStartupRoute,
+                desktopRecoveryRoute: desktopRecoveryRoute,
+                onPreparedDesktopRoute: silent || !exactDesktop
+                    ? null
+                    : (route) {
+                        if (intentIsCurrent() && !_manualDisconnectRequested && requestToken == _abortToken) {
+                          _pendingDesktopConnect = (route: route, atStartup: desktopStartupRoute != null);
+                        }
+                      },
+              );
+            }
+            return connectionRepo.connect(activeProfile, disableMemoryLimit, androidVpnStartEpoch: admissionEpoch);
+          })
           .run();
       await result.match(
         (ConnectionFailure err) async {
@@ -1092,17 +1506,30 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
               reason: 'native_core_panic_connect',
             );
           }
-          // Repository startup failures are reported only after the core and TUN
-          // stop/close path completes. Publish a terminal value before opening the
-          // dialog so a dismissed or failed dialog can never retain Connecting.
+          if (!intentIsCurrent() || _manualDisconnectRequested || _showIdleDuringAbort) return;
+          final retryInitialDesktopConnect = _pendingDesktopConnect != null && isRetryableDesktopConnectionFailure(err);
+          final retryMacosRecovery = Platform.isMacOS && silent && isRetryableDesktopConnectionFailure(err);
+          final retryWindowsRecovery = usesWindowsVpnLifecycle && silent && _windowsSessionAccepted;
+          if (retryInitialDesktopConnect || retryMacosRecovery || retryWindowsRecovery) {
+            _lastSilentAutoReconnectFailure = err;
+            if (Platform.isMacOS && (_macosNetworkUsable == false || _macosCleanupPending)) {
+              _parkMacosRecovery();
+            } else if (!silent) {
+              _scheduleAutoReconnect();
+            } else {
+              state = const AsyncData(Connecting());
+            }
+            return;
+          }
+          if (Platform.isMacOS || usesWindowsVpnLifecycle) _cancelAutoReconnect();
           await startedByUserNotifier.update(false);
+          if (!intentIsCurrent() || _manualDisconnectRequested || _showIdleDuringAbort) return;
+          state = AsyncData(Disconnected(err));
           if (silent) {
             loggy.warning("auto reconnect attempt failed", err);
             _lastSilentAutoReconnectFailure = err;
-            state = AsyncData(_visibleStatusDuringAutoReconnect(Disconnected(err)));
             return;
           }
-          state = AsyncData(Disconnected(err));
           // Presentation is captured only after platform cleanup and terminal
           // state publication. The caller schedules it after _singleStart has
           // released the exact lifecycle owner.
@@ -1337,7 +1764,16 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
   }
 
-  void _abortConnectionImmediately() {
+  Future<void> _stopWindowsSession() {
+    final activeStop = _windowsManualStop;
+    if (activeStop != null) return activeStop;
+    final stop = Completer<void>();
+    _windowsManualStop = stop.future;
+    stop.complete(Future<void>.sync(_abortConnectionImmediately).whenComplete(() => _windowsManualStop = null));
+    return stop.future;
+  }
+
+  Future<void> _abortConnectionImmediately() {
     final token = ++_abortToken;
     _manualConnectPending = false;
     _showIdleDuringAbort = true;
@@ -1346,8 +1782,40 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     _singleStart.cancel();
     _resetTransientConnectionFeatures();
     state = const AsyncData(Disconnecting());
-    unawaited(ref.read(Preferences.startedByUser.notifier).update(false));
-    unawaited(_disconnectAfterAbort(token));
+    final intentCleared = ref.read(Preferences.startedByUser.notifier).update(false);
+    if (usesWindowsVpnLifecycle) return _disconnectWindowsAfterAbort(intentCleared);
+    unawaited(intentCleared);
+    return _disconnectAfterAbort(token);
+  }
+
+  Future<void> _disconnectWindowsAfterAbort(Future<void> intentCleared) async {
+    try {
+      final repository = _connectionRepo;
+      final cleanup = _disconnect(showError: false, repository: repository);
+      await Future.wait<void>([intentCleared, cleanup, _singleStart.waitForCurrent()]);
+      if (!await cleanup || repository.isCoreStartedSnapshot) {
+        if (!await _disconnect(showError: false, repository: repository)) {
+          throw const ConnectionFailure.unexpected('VPN cleanup is incomplete');
+        }
+      }
+      if (!await _releaseDesktopProtectionAfterUserStop()) return;
+      await _settleManualDisconnectInput();
+      loggy.info('manual disconnect fully released; reconnect is available');
+    } catch (error) {
+      loggy.warning('Windows VPN stop did not complete: ${error.runtimeType}');
+      const failure = ConnectionFailure.unexpected('VPN cleanup is incomplete');
+      state = const AsyncData(Disconnected(failure));
+      unawaited(
+        _presentConnectionFailure(
+          failure,
+          dialogNotifier: ref.read(dialogNotifierProvider.notifier),
+          translationsFuture: ref.read(translationsProvider.future),
+        ),
+      );
+    } finally {
+      _showIdleDuringAbort = false;
+      _manualButtonDisconnectInProgress = false;
+    }
   }
 
   Future<void> _disconnectAfterAbort(int token) async {
@@ -1361,6 +1829,14 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     // explicit-start lease before asking native admission to reopen egress.
     await _singleStart.waitForCurrent();
     if (_abortToken != token) return;
+    if (Platform.isMacOS && !disconnectSucceeded) {
+      // The exact native cleanup remains owned by the core. Keep the
+      // controls responsive and leave protection available for explicit Stop.
+      _showIdleDuringAbort = false;
+      _manualButtonDisconnectInProgress = false;
+      state = const AsyncData(Disconnected(ConnectionFailure.unexpected('VPN cleanup is incomplete')));
+      return;
+    }
     if (!disconnectSucceeded) {
       disconnectSucceeded =
           await _tryReleaseAndroidOrdinaryNetworkingAfterTerminalDisconnect(expectedEpoch: _androidEgressEpoch).onError(
@@ -1378,6 +1854,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       loggy.warning("aborted connection cleanup did not complete; keeping reconnect unavailable");
       return;
     }
+    if (!await _releaseDesktopProtectionAfterUserStop()) return;
     _showIdleDuringAbort = false;
     _manualButtonDisconnectInProgress = false;
     await _settleManualDisconnectInput();
@@ -1389,6 +1866,15 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     if (_manualDisconnectRequested) return;
     if (_singleStart.isRunning) {
       loggy.info("TURNcoat startup timeout observed during active connection operation; repository will handle it");
+      return;
+    }
+    if ((state.valueOrNull is Connected || _macosPathRecheckPending || _desktopRouteRecoveryGeneration != null) &&
+        _beginDesktopRouteRecovery()) {
+      return;
+    }
+    if (_hasWindowsRecoveryIntent) {
+      loggy.warning('TURNcoat route did not become live before timeout; scheduling Windows recovery');
+      _scheduleAutoReconnect();
       return;
     }
     loggy.warning("TURNcoat route did not become live before timeout; stopping connection");
@@ -1405,6 +1891,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
 
   void _handleAutoReconnectTransition(ConnectionStatus? previousStatus, ConnectionStatus? nextStatus) {
     if (nextStatus is Connected) {
+      if (usesWindowsVpnLifecycle) {
+        if (_manualDisconnectRequested) return;
+        _windowsSessionAccepted = ref.read(Preferences.startedByUser);
+      }
+      if (_macosPathRecheckPending || _macosRecoveryWaiting) return;
       _manualDisconnectRequested = false;
       _resetAutoReconnect();
       return;
@@ -1414,12 +1905,28 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       return;
     }
     if (nextStatus is! Disconnected) return;
+    if (_desktopRouteRecoveryGeneration != null) {
+      // The repository's terminal core event is independent of route proof.
+      _stopRouteWatchdog();
+      _macosPathRecheckPending = false;
+      _scheduleAutoReconnect();
+      return;
+    }
+    if (_macosPathRecheckPending || _macosRecoveryWaiting) return;
     if (_manualDisconnectRequested || !ref.read(Preferences.startedByUser)) return;
-    if (!shouldScheduleAutoReconnectForTransition(
-      previousStatus,
-      nextStatus,
-      operationInProgress: _showIdleDuringAbort || _singleStart.isRunning,
-    )) {
+    if (usesWindowsVpnLifecycle) {
+      if (_hasWindowsRecoveryIntent) _scheduleAutoReconnect();
+      return;
+    }
+    final operationInProgress = _showIdleDuringAbort || _singleStart.isRunning;
+    final macosConnectionLost =
+        Platform.isMacOS && !operationInProgress && (previousStatus is Connected || previousStatus is Disconnecting);
+    if (!macosConnectionLost &&
+        !shouldScheduleAutoReconnectForTransition(
+          previousStatus,
+          nextStatus,
+          operationInProgress: operationInProgress,
+        )) {
       return;
     }
 
@@ -1427,6 +1934,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   void _handleRouteWatchdogTransition(ConnectionStatus? nextStatus) {
+    if (_desktopRouteRecoveryGeneration != null) return;
     if (!_flutterOwnsAutomaticRecovery) {
       _stopRouteWatchdog();
       return;
@@ -1446,6 +1954,9 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       _cancelExistingStartedRouteVerificationRetry();
       return;
     }
+    if (_desktopRouteRecoveryGeneration != null) return;
+    if (Platform.isMacOS && (_macosPathRecheckPending || _autoReconnectPending || _autoReconnectRunning)) return;
+    if (usesWindowsVpnLifecycle && (_autoReconnectPending || _autoReconnectRunning)) return;
     if (_awaitingAndroidAuthoritativeRecoveryStatus) return;
     if (_existingStartedRouteVerificationRetryTimer?.isActive == true) return;
     if (!shouldVerifyRouteAfterResume(
@@ -1551,7 +2062,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
               return;
             }
             _existingStartedRouteVerificationFailures = 0;
-            await _reconnectAfterRouteWatchdogFailure(err);
+            if (!_beginDesktopRouteRecovery()) await _reconnectAfterRouteWatchdogFailure(err);
           }
         },
         (_) {
@@ -1603,14 +2114,21 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   Duration _routeWatchdogInitialDelayForCurrentRoute() {
+    if (Platform.isMacOS) return _macosStableRouteWatchdogInterval;
     if (Platform.isIOS) return _iosStableRouteWatchdogIntervalForCurrentLifecycle();
     return _isTurncoatRouteInUse ? _turncoatRouteWatchdogInitialDelay : _routeWatchdogInitialDelay;
   }
 
   Duration _routeWatchdogIntervalForCurrentRoute({bool? turncoatInUse}) {
+    if (Platform.isMacOS) return _macosStableRouteWatchdogInterval;
     if (Platform.isIOS) return _iosStableRouteWatchdogIntervalForCurrentLifecycle();
     return (turncoatInUse ?? _isTurncoatRouteInUse) ? _turncoatRouteWatchdogInterval : _routeWatchdogInterval;
   }
+
+  Duration get _macosStableRouteWatchdogInterval => switch (WidgetsBinding.instance.lifecycleState) {
+    AppLifecycleState.hidden || AppLifecycleState.paused => _iosStableBackgroundRouteWatchdogInterval,
+    _ => _iosStableRouteWatchdogInterval,
+  };
 
   Duration _iosStableRouteWatchdogIntervalForCurrentLifecycle() =>
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed
@@ -1626,8 +2144,9 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   int _routeWatchdogMaxFailuresForCurrentRoute({bool? turncoatInUse}) {
-    if (Platform.isIOS && (turncoatInUse ?? _isTurncoatRouteInUse)) return 2;
-    return (turncoatInUse ?? _isTurncoatRouteInUse) ? _turncoatRouteWatchdogMaxFailures : _routeWatchdogMaxFailures;
+    final usesTurncoat = turncoatInUse ?? _isTurncoatRouteInUse;
+    if ((Platform.isMacOS && !usesTurncoat) || (Platform.isIOS && usesTurncoat)) return 2;
+    return usesTurncoat ? _turncoatRouteWatchdogMaxFailures : _routeWatchdogMaxFailures;
   }
 
   bool get _isTurncoatRouteInUse {
@@ -1650,15 +2169,112 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       _flutterOwnsAutomaticRecovery &&
       !_manualDisconnectRequested &&
       ref.read(Preferences.startedByUser) &&
-      state.valueOrNull is Connected &&
+      (state.valueOrNull is Connected || _macosPathRecheckPending || _desktopRouteRecoveryGeneration != null) &&
+      _macosNetworkUsable != false &&
       !_autoReconnectRunning;
 
   bool get _shouldManageRouteWatchdogFailure =>
       !_manualDisconnectRequested && ref.read(Preferences.startedByUser) && !_autoReconnectRunning;
 
+  bool get _canRecoverDesktopRouteInPlace {
+    if (!PlatformUtils.isDesktop) return false;
+    final repository = _connectionRepo;
+    return repository is ConnectionRepositoryImpl && repository.configOptionsSnapshot?.enableTun != false;
+  }
+
+  bool _beginDesktopRouteRecovery({int generation = 0}) {
+    if (!_canRecoverDesktopRouteInPlace || !_shouldManageRouteWatchdogFailure) return false;
+    if (_desktopRouteRecoveryGeneration != null) return true;
+    _desktopRouteRecoveryGeneration = generation;
+    _cancelExistingStartedRouteVerificationRetry();
+    loggy.info('recovering selected desktop route within the current TUN');
+    state = const AsyncData(Connecting());
+    if (_macosNetworkUsable != false) _scheduleRouteWatchdogCheck(Duration.zero);
+    return true;
+  }
+
+  Future<void> _runDesktopRouteRecoveryCheck(ConnectionRepositoryImpl repository) async {
+    final revision = _routeWatchdogRevision;
+    final intent = _connectIntentGeneration;
+    final abortToken = _abortToken;
+    var generation = _desktopRouteRecoveryGeneration!;
+    bool isCurrent() =>
+        _desktopRouteRecoveryGeneration == generation &&
+        revision == _routeWatchdogRevision &&
+        intent == _connectIntentGeneration &&
+        abortToken == _abortToken &&
+        _shouldRunRouteWatchdog;
+
+    _routeWatchdogRunning = true;
+    try {
+      if (generation == 0) {
+        final owner = await repository.observeDesktopRoute(0, false);
+        if (!isCurrent()) return;
+        switch (owner.health) {
+          case DesktopRouteHealth.active when owner.generation != 0:
+            generation = owner.generation;
+            _desktopRouteRecoveryGeneration = generation;
+          case DesktopRouteHealth.tunFailed || DesktopRouteHealth.coreStopped || DesktopRouteHealth.proxyOnly:
+            await _restartAfterDesktopRouteCheck(owner.health);
+            return;
+          default:
+            return;
+        }
+      }
+
+      final result = await recoverDesktopRouteOnce(
+        generation: generation,
+        isCurrent: isCurrent,
+        observe: repository.observeDesktopRoute,
+        verify: () async => (await repository.verifyDesktopSelectedRoute().run()).isRight(),
+      );
+      if (!isCurrent()) return;
+      switch (result) {
+        case DesktopRouteRecoveryResult.pending:
+          return;
+        case DesktopRouteRecoveryResult.restored:
+          _desktopRouteRecoveryGeneration = null;
+          _macosPathRecheckPending = false;
+          _routeWatchdogFailures = 0;
+          repository.markDesktopRouteVerified();
+          state = const AsyncData(Connected());
+          loggy.info('selected desktop route recovered within the current TUN');
+        case DesktopRouteRecoveryResult.restart:
+          // The exact in-place owner reported a local TUN or core failure.
+          await _restartAfterDesktopRouteCheck();
+        case DesktopRouteRecoveryResult.superseded:
+          // Reacquire ownership on a later check without acting on the old proof.
+          _desktopRouteRecoveryGeneration = 0;
+      }
+    } finally {
+      _routeWatchdogRunning = false;
+      if (_shouldRunRouteWatchdog && _routeWatchdogTimer == null) {
+        _scheduleRouteWatchdogCheck(
+          _desktopRouteRecoveryGeneration != null
+              ? _desktopRouteRecoveryRetryDelay
+              : _routeWatchdogIntervalForCurrentRoute(),
+        );
+      }
+    }
+  }
+
+  Future<void> _restartAfterDesktopRouteCheck([DesktopRouteHealth? health]) async {
+    _desktopRouteRecoveryGeneration = null;
+    _macosPathRecheckPending = false;
+    final detail = health == DesktopRouteHealth.proxyOnly
+        ? 'desktop proxy-only route failed'
+        : 'desktop TUN or core failed';
+    await _reconnectAfterRouteWatchdogFailure(ConnectionFailure.unexpected(detail));
+  }
+
   Future<void> _runRouteWatchdogCheck() async {
     if (_routeWatchdogRunning) return;
     if (!_shouldRunRouteWatchdog) {
+      if (_desktopRouteRecoveryGeneration != null &&
+          _macosNetworkUsable == false &&
+          _shouldManageRouteWatchdogFailure) {
+        return;
+      }
       _stopRouteWatchdog();
       return;
     }
@@ -1666,16 +2282,51 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       _scheduleRouteWatchdogCheck(_routeWatchdogRetryDelayForCurrentRoute());
       return;
     }
+    final repository = _connectionRepo;
+    if (_desktopRouteRecoveryGeneration != null && repository is ConnectionRepositoryImpl) {
+      await _runDesktopRouteRecoveryCheck(repository);
+      return;
+    }
 
     _routeWatchdogRunning = true;
+    final watchdogRevision = _routeWatchdogRevision;
+    final macosPathRecheck = _macosPathRecheckPending;
     final requireFreshRoute = _nextRouteWatchdogCheckRequiresFreshRoute;
     _nextRouteWatchdogCheckRequiresFreshRoute = false;
     final turncoatInUse = _isTurncoatRouteInUse;
+    final preserveLongLivedRoute = turncoatInUse && !Platform.isMacOS && !_canRecoverDesktopRouteInPlace;
     final maxFailures = _routeWatchdogMaxFailuresForCurrentRoute(turncoatInUse: turncoatInUse);
     var nextDelay = _routeWatchdogIntervalForCurrentRoute(turncoatInUse: turncoatInUse);
     var keepChecking = true;
+    bool wasSuperseded() {
+      if (watchdogRevision == _routeWatchdogRevision) return false;
+      if (_shouldRunRouteWatchdog && _routeWatchdogTimer == null) {
+        _scheduleRouteWatchdogCheck(Duration.zero, requireFreshRoute: true);
+      }
+      return true;
+    }
+
     try {
-      final result = await _connectionRepo.verifyConnectedRoute().run();
+      var desktopGeneration = 0;
+      if (_canRecoverDesktopRouteInPlace && repository is ConnectionRepositoryImpl) {
+        final owner = await repository.observeDesktopRoute(0, false);
+        if (wasSuperseded() || !_shouldManageRouteWatchdogFailure) return;
+        if (owner.health == DesktopRouteHealth.active) desktopGeneration = owner.generation;
+        if (owner.health == DesktopRouteHealth.tunFailed || owner.health == DesktopRouteHealth.coreStopped) {
+          _beginDesktopRouteRecovery(generation: owner.generation);
+          return;
+        }
+      }
+      final checkForWindowsProtectedTraffic =
+          usesWindowsVpnLifecycle && !requireFreshRoute && _routeWatchdogFailures + 1 >= maxFailures;
+      final operation = switch (repository) {
+        ConnectionRepositoryImpl() when checkForWindowsProtectedTraffic => repository.verifyWindowsRouteWatchdog(),
+        ConnectionRepositoryImpl() when Platform.isMacOS && _canRecoverDesktopRouteInPlace =>
+          repository.verifyDesktopSelectedRoute(),
+        _ => repository.verifyConnectedRoute(),
+      };
+      final result = await operation.run();
+      if ((PlatformUtils.isDesktop || usesWindowsVpnLifecycle) && wasSuperseded()) return;
       if (!_shouldManageRouteWatchdogFailure) return;
       await result.match(
         (err) async {
@@ -1683,11 +2334,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
             _routeWatchdogFailures,
             routeHealthy: false,
             requireFreshRoute: requireFreshRoute,
-            preserveLongLivedRoute: turncoatInUse,
+            preserveLongLivedRoute: preserveLongLivedRoute,
             maxFailures: maxFailures,
           );
           loggy.warning(
-            turncoatInUse && !Platform.isIOS
+            preserveLongLivedRoute && !Platform.isIOS
                 ? "route watchdog failed ($_routeWatchdogFailures/$maxFailures, preserving TURNcoat route)"
                 : "route watchdog failed ($_routeWatchdogFailures/$maxFailures)",
             err,
@@ -1695,10 +2346,12 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
           if (shouldReconnectAfterRouteWatchdogFailures(
             _routeWatchdogFailures,
             maxFailures: maxFailures,
-            preserveLongLivedRoute: turncoatInUse,
+            preserveLongLivedRoute: preserveLongLivedRoute,
             isIOS: Platform.isIOS,
           )) {
-            final reconnectStarted = await _reconnectAfterRouteWatchdogFailure(err);
+            final reconnectStarted =
+                _beginDesktopRouteRecovery(generation: desktopGeneration) ||
+                await _reconnectAfterRouteWatchdogFailure(err);
             keepChecking = !reconnectStarted;
             if (!reconnectStarted) nextDelay = _routeWatchdogRetryDelayForCurrentRoute(turncoatInUse: turncoatInUse);
           } else {
@@ -1706,6 +2359,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
           }
         },
         (_) {
+          if (macosPathRecheck) {
+            _macosPathRecheckPending = false;
+            state = const AsyncData(Connected());
+          }
           if (_routeWatchdogFailures > 0) {
             loggy.info("route watchdog recovered after $_routeWatchdogFailures failed check(s)");
           }
@@ -1727,7 +2384,19 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       return false;
     }
     if (!_shouldManageRouteWatchdogFailure) return false;
+    if (_hasWindowsRecoveryIntent) {
+      loggy.warning('route watchdog reconnecting after failed health checks', cause);
+      _scheduleAutoReconnect();
+      return true;
+    }
+    final watchdogRevision = _routeWatchdogRevision;
+    final intentGeneration = _connectIntentGeneration;
+    final abortToken = _abortToken;
+    bool recoveryIsCurrent() =>
+        intentGeneration == _connectIntentGeneration && abortToken == _abortToken && !_manualDisconnectRequested;
     final activeProfile = await ref.read(activeProfileProvider.future);
+    if (!recoveryIsCurrent() || !_shouldManageRouteWatchdogFailure) return false;
+    if (Platform.isMacOS && (watchdogRevision != _routeWatchdogRevision || _macosNetworkUsable == false)) return false;
     if (activeProfile == null) {
       loggy.warning("route watchdog stopped connection: no active profile");
       _markManualDisconnect();
@@ -1737,19 +2406,43 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
 
     loggy.warning("route watchdog reconnecting after failed health checks", cause);
+    final repository = _connectionRepo;
+    final exactDesktop = PlatformUtils.isDesktop && repository is ConnectionRepositoryImpl;
+    final desktopRecoveryRoute = exactDesktop ? _readVerifiedDesktopRoute() : null;
     var reconnectFailed = false;
     final started = await _singleStart.run(
       () async {
-        _manualDisconnectRequested = false;
+        if (!recoveryIsCurrent()) return;
         _showIdleDuringAbort = false;
         _cancelAutoReconnect();
+        if (Platform.isMacOS) {
+          _autoReconnectPending = true;
+          state = const AsyncData(Connecting());
+        }
         await ref.read(Preferences.startedByUser.notifier).update(true);
-        final result = await _connectionRepo.reconnect(activeProfile, ref.read(Preferences.disableMemoryLimit)).run();
+        if (!recoveryIsCurrent()) return;
+        final disableMemoryLimit = ref.read(Preferences.disableMemoryLimit);
+        final result = exactDesktop
+            ? desktopRecoveryRoute == null
+                  ? left<ConnectionFailure, Unit>(
+                      const ConnectionFailure.invalidConfig('The last connected desktop route is unavailable.'),
+                    )
+                  : await repository
+                        .reconnect(activeProfile, disableMemoryLimit, desktopRecoveryRoute: desktopRecoveryRoute)
+                        .run()
+            : await repository.reconnect(activeProfile, disableMemoryLimit).run();
+        if (!recoveryIsCurrent()) return;
         await result.match(
           (err) async {
-            reconnectFailed = true;
             loggy.warning("route watchdog reconnect failed", err);
             await _disconnect(showError: false);
+            if (!recoveryIsCurrent()) return;
+            reconnectFailed = !Platform.isMacOS || isRetryableDesktopConnectionFailure(err);
+            if (!reconnectFailed) {
+              _cancelAutoReconnect();
+              await ref.read(Preferences.startedByUser.notifier).update(false);
+              if (recoveryIsCurrent()) state = AsyncData(Disconnected(err));
+            }
           },
           (_) {
             _routeWatchdogFailures = 0;
@@ -1762,6 +2455,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
         loggy.debug("route watchdog reconnect skipped while another connection operation is running");
       },
     );
+    if (Platform.isMacOS) _resumeMacosRecovery();
     if (reconnectFailed && !_manualDisconnectRequested && ref.read(Preferences.startedByUser)) {
       _scheduleAutoReconnect();
     }
@@ -1769,6 +2463,8 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   }
 
   void _stopRouteWatchdog() {
+    _routeWatchdogRevision++;
+    _desktopRouteRecoveryGeneration = null;
     _routeWatchdogTimer?.cancel();
     _routeWatchdogTimer = null;
     _nextRouteWatchdogCheckRequiresFreshRoute = false;
@@ -1785,6 +2481,12 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
 
   void _markManualDisconnect() {
     _manualDisconnectRequested = true;
+    if (PlatformUtils.isDesktop) _stopRouteWatchdog();
+    if (usesWindowsVpnLifecycle) {
+      _windowsSessionAccepted = false;
+      _autoReconnectRunning = false;
+      ++_connectIntentGeneration;
+    }
     _cancelPendingNativeConnectRequestForTerminalStop();
     _cancelExistingStartedRouteVerificationRetry();
     _cancelAutoReconnect();
@@ -1801,11 +2503,22 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       return;
     }
     if (_autoReconnectTimer?.isActive == true || _autoReconnectRunning) return;
+    if (usesWindowsVpnLifecycle && (!_hasWindowsRecoveryIntent || !ref.read(Preferences.startedByUser))) return;
+    if (Platform.isMacOS && (_macosNetworkUsable == false || _macosCleanupPending)) {
+      _parkMacosRecovery();
+      return;
+    }
 
-    final delay = autoReconnectDelayForAttempt(_autoReconnectAttempt, isAndroid: Platform.isAndroid);
+    final delay = autoReconnectDelayForAttempt(
+      _autoReconnectAttempt,
+      isAndroid: Platform.isAndroid,
+      isDesktop: usesWindowsVpnLifecycle || PlatformUtils.isDesktop,
+    );
     _autoReconnectAttempt += 1;
     _autoReconnectPending = true;
-    final visible = _visibleStatusDuringAutoReconnect(state.valueOrNull ?? const Disconnected());
+    final visible = usesWindowsVpnLifecycle
+        ? const Connecting()
+        : _visibleStatusDuringAutoReconnect(state.valueOrNull ?? const Disconnected());
     if (state.valueOrNull != visible) {
       state = AsyncData(visible);
     }
@@ -1822,8 +2535,17 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       return;
     }
     if (_autoReconnectRunning) return;
-    if (_manualDisconnectRequested || !ref.read(Preferences.startedByUser)) {
+    final windowsRecovery = usesWindowsVpnLifecycle;
+    final macosRecovery = Platform.isMacOS;
+    final desktopRecovery = windowsRecovery || PlatformUtils.isDesktop;
+    if (_manualDisconnectRequested ||
+        !ref.read(Preferences.startedByUser) ||
+        (windowsRecovery && !_hasWindowsRecoveryIntent)) {
       _autoReconnectPending = false;
+      return;
+    }
+    if (macosRecovery && (_macosNetworkUsable == false || _macosCleanupPending)) {
+      _parkMacosRecovery();
       return;
     }
     if (state case AsyncData(value: Connected())) {
@@ -1832,25 +2554,86 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
     if (state case AsyncData(value: Connecting()) when !_autoReconnectPending) return;
 
-    final activeProfile = await ref.read(activeProfileProvider.future);
-    if (activeProfile == null) {
-      loggy.info("auto reconnect stopped: no active profile");
-      _markManualDisconnect();
-      await ref.read(Preferences.startedByUser.notifier).update(false);
-      return;
+    final intentGeneration = _connectIntentGeneration;
+    final abortToken = _abortToken;
+    bool recoveryIsCurrent() =>
+        intentGeneration == _connectIntentGeneration && abortToken == _abortToken && !_manualDisconnectRequested;
+    _lastSilentAutoReconnectFailure = null;
+    if (!windowsRecovery) {
+      _autoReconnectPending = false;
     }
-
-    _autoReconnectPending = false;
     _autoReconnectRunning = true;
     var connectStarted = false;
     try {
-      loggy.info("auto reconnect attempt $_autoReconnectAttempt");
-      await ref.read(Preferences.startedByUser.notifier).update(true);
-      connectStarted = await _connect(silent: true);
+      final profileFuture = ref.read(activeProfileProvider.future);
+      final activeProfile = await (desktopRecovery ? profileFuture.timeout(const Duration(seconds: 8)) : profileFuture);
+      if (!recoveryIsCurrent() || !ref.read(Preferences.startedByUser) || state.valueOrNull is Connected) return;
+      final useExactRoute = desktopRecovery && _connectionRepo is ConnectionRepositoryImpl;
+      final pending = _pendingDesktopConnect;
+      final recoveryRoute = useExactRoute ? pending?.route ?? _readVerifiedDesktopRoute() : null;
+      if (pending?.atStartup == true && !ref.read(Preferences.desktopAutoConnect)) {
+        _cancelAutoReconnect();
+        await ref.read(Preferences.startedByUser.notifier).update(false);
+        if (recoveryIsCurrent()) state = const AsyncData(Disconnected());
+        return;
+      }
+      final routeUnavailable = useExactRoute && recoveryRoute == null;
+      if (windowsRecovery && (activeProfile == null || routeUnavailable)) {
+        loggy.info('Windows recovery is waiting for the last connected route');
+      } else if (activeProfile == null || routeUnavailable) {
+        loggy.info("auto reconnect stopped: no active profile or verified route");
+        _cancelAutoReconnect();
+        await ref.read(Preferences.startedByUser.notifier).update(false);
+        if (recoveryIsCurrent()) {
+          state = AsyncData(
+            Disconnected(
+              useExactRoute
+                  ? const ConnectionFailure.invalidConfig('The last connected desktop route is unavailable.')
+                  : null,
+            ),
+          );
+        }
+        return;
+      } else {
+        loggy.info("auto reconnect attempt $_autoReconnectAttempt");
+        connectStarted = await _connect(
+          silent: true,
+          connectIntentGeneration: desktopRecovery ? intentGeneration : null,
+          desktopProfile: windowsRecovery ? activeProfile : null,
+          desktopStartupRoute: pending?.atStartup == true ? recoveryRoute : null,
+          desktopRecoveryRoute: recoveryRoute,
+        );
+      }
+    } catch (error) {
+      if (!desktopRecovery) rethrow;
+      loggy.warning('desktop automatic connection attempt did not complete: ${error.runtimeType}');
     } finally {
-      _autoReconnectRunning = false;
+      if (!windowsRecovery || recoveryIsCurrent()) _autoReconnectRunning = false;
     }
 
+    if (windowsRecovery) {
+      if (!recoveryIsCurrent() || !_hasWindowsRecoveryIntent || !ref.read(Preferences.startedByUser)) return;
+      final repository = _connectionRepo;
+      if (state.valueOrNull is Connected) {
+        _resetAutoReconnect();
+      } else if (connectStarted &&
+          !_autoReconnectPending &&
+          _lastSilentAutoReconnectFailure == null &&
+          repository is ConnectionRepositoryImpl &&
+          repository.hasVerifiedRuntime) {
+        // The verified route can be ready before its stream event reaches Flutter.
+        state = const AsyncData(Connected());
+      } else {
+        _scheduleAutoReconnect();
+      }
+      return;
+    }
+
+    if (macosRecovery) {
+      if (!recoveryIsCurrent()) return;
+      _resumeMacosRecovery();
+    }
+    if (_macosRecoveryWaiting) return;
     if (!connectStarted && !_manualDisconnectRequested && ref.read(Preferences.startedByUser)) {
       _scheduleAutoReconnect();
       return;
@@ -1878,19 +2661,33 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   void _resetAutoReconnect() {
     _manualDisconnectRequested = false;
     _cancelAutoReconnect();
-    _autoReconnectRunning = false;
+    if (!usesWindowsVpnLifecycle) _autoReconnectRunning = false;
   }
 
   void _cancelAutoReconnect() {
     _autoReconnectTimer?.cancel();
     _autoReconnectTimer = null;
     _autoReconnectPending = false;
+    _macosPathRecheckPending = false;
+    _macosRecoveryWaiting = false;
+    _macosRecoverySignalled = false;
     _lastSilentAutoReconnectFailure = null;
+    _pendingDesktopConnect = null;
     _autoReconnectAttempt = 0;
   }
 
   ConnectionStatus _visibleConnectionStatus(ConnectionStatus event) {
-    final afterAbort = _visibleStatusAfterAbort(event);
+    if (_desktopRouteRecoveryGeneration != null && !_manualDisconnectRequested) {
+      // Only a terminal core event can interrupt the same-TUN recovery.
+      return event is Disconnected ? event : const Connecting();
+    }
+    if (event is Connected && (_macosPathRecheckPending || _macosRecoveryWaiting)) return const Connecting();
+    final windowsConnectedEvent = usesWindowsVpnLifecycle && event is Connected;
+    if (windowsConnectedEvent && _autoReconnectPending && !_manualDisconnectRequested) {
+      return const Connecting();
+    }
+    final status = windowsConnectedEvent && _manualDisconnectRequested ? const Disconnected() : event;
+    final afterAbort = _visibleStatusAfterAbort(status);
     final afterAutoReconnect = _visibleStatusDuringAutoReconnect(afterAbort);
     final afterManualButtonDisconnect = visibleStatusDuringManualButtonDisconnect(
       afterAutoReconnect,
@@ -1902,7 +2699,13 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   ConnectionStatus _visibleStatusDuringAutoReconnect(ConnectionStatus event) {
     return visibleStatusDuringAutoReconnect(
       event,
-      autoReconnectActive: _autoReconnectPending || _autoReconnectRunning || _manualConnectPending,
+      autoReconnectActive:
+          _autoReconnectPending ||
+          _autoReconnectRunning ||
+          _macosRecoveryWaiting ||
+          _macosPathRecheckPending ||
+          _manualConnectPending ||
+          _windowsProfileReloadPending,
       startedByUser: ref.read(Preferences.startedByUser) || _manualConnectPending,
       manualDisconnectRequested: _manualDisconnectRequested,
     );
@@ -1994,7 +2797,8 @@ bool shouldVerifyRouteAfterResume(
 bool existingStartedSessionIsOwned({required bool flutterStartedByUser, required bool? platformStartedByUser}) =>
     platformStartedByUser ?? flutterStartedByUser;
 
-Duration autoReconnectDelayForAttempt(int attempt, {required bool isAndroid}) {
+Duration autoReconnectDelayForAttempt(int attempt, {required bool isAndroid, bool isDesktop = false}) {
+  if (isDesktop) return const Duration(seconds: 1);
   final delayIndex = attempt.clamp(0, ConnectionNotifier._autoReconnectDelays.length - 1);
   final delay = ConnectionNotifier._autoReconnectDelays[delayIndex];
   if (isAndroid && delay < ConnectionNotifier._androidAutoReconnectMinimumDelay) {
@@ -2002,6 +2806,20 @@ Duration autoReconnectDelayForAttempt(int attempt, {required bool isAndroid}) {
   }
   return delay;
 }
+
+bool shouldResumeMacosAutomaticConnection({
+  required bool pending,
+  required bool networkUsable,
+  required bool cleanupPending,
+  required bool startedByUser,
+  required bool manualDisconnectRequested,
+}) => pending && networkUsable && !cleanupPending && startedByUser && !manualDisconnectRequested;
+
+bool isRetryableDesktopConnectionFailure(ConnectionFailure? failure) =>
+    failure == null ||
+    (!failure.isCancellation &&
+        (failure is UnexpectedConnectionFailure && failure.error is! MacosVpnComponentUnavailable ||
+            failure is BackgroundCoreNotAvailable));
 
 bool shouldContinueAutoReconnectAfterAttempt(
   ConnectionStatus? status, {

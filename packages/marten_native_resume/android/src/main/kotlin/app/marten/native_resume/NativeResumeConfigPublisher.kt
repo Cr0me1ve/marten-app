@@ -9,6 +9,12 @@ import java.io.File
  * automatically registered headless Flutter engines.
  */
 object NativeResumeConfigPublisher {
+    data class ClearRequest(val revision: Long)
+
+    fun prepareClearRequest(): ClearRequest = ClearRequest(NativeResumeConfigStore.currentSnapshotRevision())
+    /** Same-process service hook. The service captures/fences its exact owner. */
+    @Volatile
+    var captureProtectedSnapshotRevocation: (() -> ((String) -> Unit)?)? = null
     private const val PREFERENCES_NAME = "FlutterSharedPreferences"
     private const val ACTIVE_CONFIG_PATH = "flutter.active_config_path"
     private const val ACTIVE_PROFILE_NAME = "flutter.active_profile_name"
@@ -30,16 +36,29 @@ object NativeResumeConfigPublisher {
     }
 
     @Synchronized
-    fun clear(context: Context) {
-        NativeResumeConfigStore.clear(context)
-        check(
-            preferences(context).edit()
-                .putString(ACTIVE_CONFIG_PATH, "")
-                .putString(ACTIVE_PROFILE_NAME, "")
-                .putBoolean(ACTIVE_CONFIG_USES_TURNCOAT, false)
-                .putString(ACTIVE_CONFIG_FINGERPRINT, "")
-                .commit(),
-        ) { "failed to clear native resume config metadata" }
+    fun clear(context: Context, request: ClearRequest = prepareClearRequest()) {
+        val revision = request.revision
+        if (NativeResumeConfigStore.currentSnapshotRevision() != revision) return
+        val revoke = captureProtectedSnapshotRevocation?.invoke()
+        val protectedFingerprint = runCatching {
+            NativeResumeConfigStore.protectedStoredFingerprint(context)
+        }.getOrNull()
+        var removed = false
+        try {
+            NativeResumeConfigStore.clearIfRevision(context, revision) {
+                removed = true
+                check(
+                    preferences(context).edit()
+                        .putString(ACTIVE_CONFIG_PATH, "")
+                        .putString(ACTIVE_PROFILE_NAME, "")
+                        .putBoolean(ACTIVE_CONFIG_USES_TURNCOAT, false)
+                        .putString(ACTIVE_CONFIG_FINGERPRINT, "")
+                        .commit(),
+                ) { "failed to clear native resume config metadata" }
+            }
+        } finally {
+            if (removed && protectedFingerprint != null) revoke?.invoke(protectedFingerprint)
+        }
     }
 
     private fun preferences(context: Context) =

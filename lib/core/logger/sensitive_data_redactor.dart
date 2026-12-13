@@ -19,7 +19,7 @@ class SensitiveDataRedactor {
     caseSensitive: false,
   );
   static final _namedSecretPattern = RegExp(
-    r'''("?(?:authorization|x-client-secret|x-device-id|client[_-]?secret|device[_-]?id|push[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|private[_-]?key|password|uuid|call[_-]?urls?)"?\s*[:=]\s*)(\[[^\]]*\]|"[^"]*"|'[^']*'|[^,&\s}\]]+)''',
+    r'''(["']?(?:authorization|x-client-secret|x-device-id|client[_-]?secret|device[_-]?id|profile[_-]?id|push[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|token|private[_-]?key|password|uuid|call[_-]?urls?)["']?\s*[:=]\s*)(\[[^\]]*\]|"[^"]*"|'[^']*'|[^,&\s}\]]+)''',
     caseSensitive: false,
   );
   static final _subscriptionTokenPattern = RegExp(r'(/(?:sub|subscriptions)/)[^/?#\s]+', caseSensitive: false);

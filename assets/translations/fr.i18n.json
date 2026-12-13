@@ -229,7 +229,7 @@
         "title": "Routage",
         "perAppProxy": {
           "title": "Proxy par application",
-          "hideSysApps": "Masquer les applications système",
+          "showAllApps": "Afficher toutes les applications",
           "options": {
             "import": {
               "clipboard": "Importer la sélection depuis le presse-papiers",

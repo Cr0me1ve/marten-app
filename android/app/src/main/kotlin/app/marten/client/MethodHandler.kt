@@ -115,11 +115,14 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
             WasVpnUserSessionExplicitlyStopped("was_vpn_user_session_explicitly_stopped"),
             TryBeginFlutterRestart("try_begin_flutter_restart"),
             ValidateFlutterRestart("validate_flutter_restart"),
+            PrepareFlutterRestart("prepare_flutter_restart"),
+            RecoverFlutterRestart("recover_flutter_restart"),
             EndFlutterRestart("end_flutter_restart"),
             AddGrpcClientPublicKey("add_grpc_client_public_key"),
             GetGrpcServerPublicKey("get_grpc_server_public_key"),
             GetStableDeviceID("get_stable_device_id"),
             GetSubscriptionClientMetadata("get_subscription_client_metadata"),
+            GetPrivateDnsMode("get_private_dns_mode"),
             ICMPPing("icmp_ping"),
             TLSPing("tls_ping"),
             CancelLocalProbes("cancel_local_probes"),
@@ -143,6 +146,12 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            Trigger.GetPrivateDnsMode.method -> {
+                scope.launch(Dispatchers.IO) {
+                    result.respondCatching { success(PrivateDnsSettings.readMode(appContext)) }
+                }
+            }
+
             Trigger.ClaimVpnStartLease.method -> {
                 // This handler is deliberately synchronous. Platform-channel
                 // delivery orders the accepted Connect lease before a later
@@ -535,8 +544,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                             success(null)
                             return@respondCatching
                         }
-                        val activity = MainActivity.instance
-                        val initialStatus = activity.boundServiceStatus ?: activity.serviceStatus.value ?: Status.Stopped
+                        val initialStatus = BoxService.currentPlatformStatus()
                         if (initialStatus == Status.Stopped || initialStatus == Status.Stopping) {
                             success(null)
                             return@respondCatching
@@ -544,11 +552,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                         val token = ServiceLifecycleOwnership.awaitFlutterRestartLease(
                             FLUTTER_RESTART_WAIT_TIMEOUT_MS,
                         )
-                        val admittedStatus = activity.boundServiceStatus ?: activity.serviceStatus.value ?: Status.Stopped
-                        val admitted = token != null &&
-                            admittedStatus == Status.Started &&
-                            Settings.startedByUser &&
-                            ServiceLifecycleOwnership.isFlutterRestartLeaseCurrent(token)
+                        val admitted = token != null && BoxService.beginFlutterRestart(token)
                         if (token != null && !admitted) {
                             ServiceLifecycleOwnership.releaseFlutterRestart(token)
                         }
@@ -559,14 +563,40 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 
             Trigger.ValidateFlutterRestart.method -> {
                 val token = (call.arguments as? Number)?.toLong()
-                val activity = MainActivity.instance
-                val status = activity.boundServiceStatus ?: activity.serviceStatus.value ?: Status.Stopped
-                result.success(
-                    token != null &&
-                        status == Status.Started &&
-                        Settings.startedByUser &&
-                        ServiceLifecycleOwnership.isFlutterRestartLeaseCurrent(token),
-                )
+                result.success(token != null && BoxService.validateFlutterRestart(token))
+            }
+
+            Trigger.PrepareFlutterRestart.method -> {
+                scope.launch(Dispatchers.IO) {
+                    result.respondCatching {
+                        val args = call.arguments as? Map<*, *> ?: error("missing restart arguments")
+                        val token = (args["token"] as? Number)?.toLong() ?: error("missing restart token")
+                        if (!BoxService.validateFlutterRestart(token)) {
+                            success(false)
+                            return@respondCatching
+                        }
+                        val path = args["path"] as? String ?: error("missing restart config")
+                        val name = args["name"] as? String ?: ""
+                        val disableMemoryLimit = args["disableMemoryLimit"] as? Boolean ?: false
+                        val prepared = NativeResumeConfigStore.prepareFromPlaintextFile(Application.application, File(path))
+                        var accepted = false
+                        try {
+                            accepted = BoxService.prepareFlutterRestart(token, prepared, name, disableMemoryLimit)
+                            success(accepted)
+                        } finally {
+                            if (!accepted) NativeResumeConfigStore.discardPreparedConfig(prepared)
+                        }
+                    }
+                }
+            }
+
+            Trigger.RecoverFlutterRestart.method -> {
+                scope.launch(Dispatchers.IO) {
+                    result.respondCatching {
+                        val token = (call.arguments as? Number)?.toLong()
+                        success(token != null && BoxService.recoverFlutterRestart(token))
+                    }
+                }
             }
 
             Trigger.ValidateVpnUserSession.method -> {
@@ -588,10 +618,12 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
 
             Trigger.EndFlutterRestart.method -> {
                 val token = (call.arguments as? Number)?.toLong()
-                if (token != null) {
-                    ServiceLifecycleOwnership.releaseFlutterRestart(token)
+                scope.launch(Dispatchers.IO) {
+                    result.respondCatching {
+                        if (token != null) BoxService.endFlutterRestart(token)
+                        success(null)
+                    }
                 }
-                result.success(null)
             }
 
             else -> result.notImplemented()

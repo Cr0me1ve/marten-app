@@ -6,6 +6,7 @@ import android.security.KeyPairGeneratorSpec
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.system.Os
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.math.BigInteger
@@ -29,6 +30,10 @@ import javax.security.auth.x500.X500Principal
  * by Mobile.start; every exit path deletes that lease.
  */
 object NativeResumeConfigStore {
+    @Volatile
+    private var snapshotRevision = 0L
+
+    fun currentSnapshotRevision(): Long = snapshotRevision
     private const val AES_ALIAS = "marten-native-resume-aes-v1"
     private const val LEGACY_RSA_ALIAS = "marten-native-resume-rsa-v1"
     private const val STORE_DIR = "marten-recovery"
@@ -43,34 +48,64 @@ object NativeResumeConfigStore {
         val fingerprint: String,
     )
 
+    class PreparedConfig internal constructor(
+        internal val payload: ByteArray,
+        val usesTurncoat: Boolean,
+        val fingerprint: String,
+    )
+
     @Synchronized
     fun storeFromPlaintextFile(context: Context, source: File): StoredConfig {
+        val prepared = prepareFromPlaintextFile(context, source)
+        return try {
+            publishPreparedConfig(context, prepared).also {
+                cleanupPlaintextLeases(context)
+                deleteLegacyPlaintextCopies(context)
+            }
+        } finally {
+            discardPreparedConfig(prepared)
+        }
+    }
+
+    /** Stages an immutable encrypted request without changing future resume intent. */
+    @Synchronized
+    fun prepareFromPlaintextFile(context: Context, source: File): PreparedConfig {
         require(source.isFile) { "prepared config is missing" }
         val plaintext = source.readBytes()
-        require(plaintext.isNotEmpty()) { "prepared config is empty" }
-        val usesTurncoat = containsAsciiIgnoreCase(plaintext, "\"turncoat\"")
-        val fingerprint = sha256Hex(plaintext)
-        val encrypted = encrypt(context, plaintext)
+        try {
+            require(plaintext.isNotEmpty()) { "prepared config is empty" }
+            val usesTurncoat = containsAsciiIgnoreCase(plaintext, "\"turncoat\"")
+            val fingerprint = sha256Hex(plaintext)
+            val encrypted = encrypt(context, plaintext)
+            return PreparedConfig(encrypted, usesTurncoat, fingerprint)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    /** Called only inside the exact user/restart admission transaction. */
+    @Synchronized
+    fun publishPreparedConfig(context: Context, prepared: PreparedConfig): StoredConfig {
         val target = encryptedFile(context)
+        require(isEncryptedPayload(prepared.payload)) { "prepared recovery snapshot is unavailable" }
         target.parentFile?.mkdirs()
         val staged = File(target.parentFile, "${target.name}.staged")
         try {
             FileOutputStream(staged).use { output ->
-                output.write(encrypted)
+                output.write(prepared.payload)
                 output.fd.sync()
             }
-            // Both files live in the same private directory. POSIX rename is
-            // an atomic replacement on Android, so Quick Settings can observe
-            // either the complete previous snapshot or the complete new one,
-            // never a delete/promote gap.
             Os.rename(staged.absolutePath, target.absolutePath)
         } finally {
             staged.delete()
-            plaintext.fill(0)
         }
-        cleanupPlaintextLeases(context)
-        deleteLegacyPlaintextCopies(context)
-        return StoredConfig(target.absolutePath, usesTurncoat, fingerprint)
+        snapshotRevision += 1L
+        return StoredConfig(target.absolutePath, prepared.usesTurncoat, prepared.fingerprint)
+    }
+
+    @Synchronized
+    fun discardPreparedConfig(prepared: PreparedConfig) {
+        prepared.payload.fill(0)
     }
 
     /**
@@ -106,12 +141,35 @@ object NativeResumeConfigStore {
         }
     }
 
+    /** Identifies only a materialized protected snapshot, without a plaintext lease. */
     @Synchronized
-    fun createPlaintextLease(context: Context, generation: Long): File {
-        cleanupPlaintextLeases(context)
+    fun protectedStoredFingerprint(context: Context): String? {
         val encrypted = encryptedFile(context)
-        require(encrypted.isFile) { "encrypted recovery config is missing" }
+        if (!encrypted.isFile) return null
         val plaintext = decrypt(context, encrypted.readBytes())
+        return try {
+            val outbounds = JSONObject(String(plaintext, Charsets.UTF_8)).optJSONArray("outbounds")
+            val protected = outbounds != null && (0 until outbounds.length()).any { index ->
+                val outbound = outbounds.optJSONObject(index)
+                outbound?.optString("type") == "wireguard" &&
+                    outbound.optJSONObject("continuity")?.optInt("version") == 1
+            }
+            if (protected) sha256Hex(plaintext) else null
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun createPlaintextLease(context: Context, generation: Long, prepared: PreparedConfig? = null): File {
+        cleanupPlaintextLeases(context)
+        val plaintext = if (prepared != null) {
+            decrypt(context, prepared.payload)
+        } else {
+            val encrypted = encryptedFile(context)
+            require(encrypted.isFile) { "encrypted recovery config is missing" }
+            decrypt(context, encrypted.readBytes())
+        }
         val directory = File(context.cacheDir, LEASE_DIR).apply { mkdirs() }
         val lease = File(directory, "config-$generation.lease")
         try {
@@ -148,6 +206,16 @@ object NativeResumeConfigStore {
         if (encrypted.exists() && !encrypted.delete()) {
             error("failed to delete encrypted recovery config")
         }
+        snapshotRevision += 1L
+    }
+
+    /** A late failed sync cannot remove a newer snapshot or its metadata. */
+    @Synchronized
+    fun clearIfRevision(context: Context, expectedRevision: Long, clearMetadata: () -> Unit): Boolean {
+        if (snapshotRevision != expectedRevision) return false
+        clear(context)
+        clearMetadata()
+        return true
     }
 
     private fun encryptedFile(context: Context) = File(File(context.noBackupFilesDir, STORE_DIR), STORE_FILE)

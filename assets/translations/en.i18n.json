@@ -86,7 +86,19 @@
   "intro": {
     "banner": "All you need for an unrestricted internet",
     "termsAndPolicyCaution(rich)": "By continuing you agree to ${tap(@:pages.about.termsAndConditions)}",
-    "info(rich)": "Made with ❤️ by Marten - ${tap_source(Open Source)} (${tap_license(License)})"
+    "info(rich)": "Made with ❤️ by Marten - ${tap_source(Open Source)} (${tap_license(License)})",
+    "welcome": "Welcome to Marten",
+    "privacySubtitle": "Your connection. Your data. Your choice.",
+    "trafficTitle": "Your traffic stays private",
+    "trafficDisclosure": "Marten does not collect your browsing history, DNS history or traffic content, and does not sell or use them for advertising or tracking. Your traffic passes through the server you choose; its operator can process connection data under its own policy.",
+    "profilesTitle": "Your configurations",
+    "profilesDisclosure": "Profiles and credentials are stored encrypted on this device. When you import or update a subscription, Marten contacts its source and may send a device identifier to bind access to your device. Your source and selected server see your connection IP address.",
+    "diagnosticsDisclosure": "Optional. With your permission, Google Firebase Crashlytics receives crash and error reports, stack traces, app and OS versions, device model, diagnostic context and a technical installation identifier to help fix problems. Profiles, credentials and traffic content are excluded.",
+    "pushTitle": "Push updates for subscriptions",
+    "pushDisclosure": "Optional. Google Firebase Cloud Messaging and, on iOS, Apple APNs process delivery tokens. Your subscription’s update API receives a delivery token, an opaque profile binding, device identity, app version and language to deliver update signals. Push messages contain no subscription URL, credentials or traffic.",
+    "optionalNote": "Both options are off until you choose them and tap Start. You can change them in Settings at any time. Connecting, manual updates and scheduled updates work without either option. Turning off reports stops future sending; it does not delete reports already received by Firebase.",
+    "acknowledgement": "I have read the data disclosure and Privacy Policy. I agree to the optional data processing I selected above.",
+    "saveFailed": "Your choices could not be saved. Please try again."
   },
   "pages": {
     "home": {
@@ -197,6 +209,9 @@
         "reset": "Reset options"
       },
       "general": {
+        "continuity": "Continuous connection",
+        "continuityMsg": "Keeps the connection when the network changes",
+        "continuityChangeFailed": "Could not change the setting. Try again.",
         "title": "General",
         "locale": "Language",
         "themeMode": "Theme mode",
@@ -207,12 +222,19 @@
           "black": "Black mode"
         },
         "enableAnalytics": "Send error reports",
-        "enableAnalyticsMsg": "Send privacy-safe crash reports and recent diagnostic context to improve the app",
+        "enableAnalyticsMsg": "Helps fix app errors",
+        "pushSummary": "Updates subscriptions when the server signals",
+        "privacyDetails": "Data processing details",
         "autoIpCheck": "Automatically check connection IP",
         "dynamicNotification": "Display speed in notification",
         "hapticFeedback": "Haptic feedback",
         "actionAtClosing": "Action at closing",
         "autoStart": "Start at login",
+        "autoStartError": "Could not read or change the system login setting.",
+        "desktopAutoConnect": "Connect to the last server",
+        "desktopAutoConnectMsg": "Connect automatically when Marten starts, including at login.",
+        "blockDesktopLan": "Block local network access",
+        "blockDesktopLanMsg": "Block incoming local connections while using VPN mode. Applies on the next connection.",
         "silentStart": "Start minimized",
         "ignoreBatteryOptimizations": "Disable battery optimization",
         "ignoreBatteryOptimizationsMsg": "Remove restrictions for optimal VPN performance",
@@ -231,8 +253,10 @@
         "title": "Routing",
         "perAppProxy": {
           "title": "Split tunneling",
+          "privateDnsWarningTitle": "Private DNS and selected apps",
+          "privateDnsWarningMessage": "Android Private DNS is set to a provider hostname. Using the tunnel only for selected apps may cause DNS errors and prevent websites or apps from loading. If this happens, set Private DNS to Automatic in Android settings. Marten does not change this system setting.",
           "currentMode": "Current mode",
-          "hideSysApps": "Hide system apps",
+          "showAllApps": "Show all apps",
           "subscriptionBypass": {
             "entry": "From subscription",
             "title": "Bypassed by subscription",
@@ -294,6 +318,25 @@
           "roundRobin": "Round robin",
           "consistentHash": "Consistent hash",
           "stickySession": "Sticky session"
+        },
+        "destinationBypass": {
+          "title": "Direct destinations",
+          "summary": "Domains, IP addresses and subnets",
+          "description": "Traffic to these destinations uses your normal internet connection while Marten is connected. All other traffic keeps its current routing.",
+          "userList": "Your destinations",
+          "userListDescription": "Edit these lists to add, change or remove your own exceptions.",
+          "domains": "Domains",
+          "ipCidrs": "IP addresses and subnets",
+          "entryCount": "$count entries",
+          "subscriptionList": "From subscription",
+          "subscriptionDescription": "These exceptions are managed by the selected subscription and cannot be edited here. Only the active profile’s list is applied when connecting.",
+          "subscriptionEmpty": "This profile has no destination exceptions.",
+          "profile": "Profile",
+          "domainHelp": "One entry per line. example.com matches exactly; *.example.com matches subdomains only. Use ASCII or Punycode names.",
+          "ipHelp": "One IPv4, IPv6 or CIDR subnet per line.",
+          "invalidEntry": "Check the entries: use a domain, IP address or subnet in the corresponding list, without a URL, port or path.",
+          "tooMany": "Use no more than 4096 entries per list.",
+          "loadError": "Could not load subscription exceptions."
         },
         "blockAds": "Block advertisements",
         "bypassLan": "Bypass LAN",
@@ -393,6 +436,27 @@
             "clearSelection": "Clear selection",
             "uninstalled": "Uninstalled"
           }
+        },
+        "windowsApps": {
+          "title": "Split tunneling for apps",
+          "summary": "Choose Windows apps that bypass the VPN",
+          "description": "Selected applications use your normal internet connection while Marten is connected in VPN mode. All other applications keep their current routing.",
+          "enable": "Bypass VPN for selected apps",
+          "active": "Enabled in VPN mode",
+          "inactive": "Disabled — the application list is saved",
+          "requiresTun": "Requires VPN (TUN) connection mode",
+          "selectTun": "Open connection settings and select VPN mode. Application rules do not apply in system proxy or proxy-only mode.",
+          "help": "Add the .exe files that use the network, including any helper processes. Restart these applications or reconnect to apply the rules to new connections. Shared Windows DNS and Marten’s connection checks stay on the protected route. A path that changes after an application update must be added again.",
+          "applications": "Applications without VPN",
+          "entryCount": "$count applications",
+          "add": "Add .exe",
+          "remove": "Remove application",
+          "empty": "No applications selected. Add an executable to create an exception.",
+          "noMatches": "No matching applications.",
+          "invalidExecutable": "Select a full path to an .exe file. Marten itself cannot be excluded.",
+          "tooMany": "Select no more than 256 applications.",
+          "pickerError": "Could not open the application picker.",
+          "saveError": "Could not save application exceptions. Try again."
         }
       },
       "dns": {
@@ -437,7 +501,10 @@
         "tproxyPort": "Transparent proxy port",
         "directPort": "Direct port",
         "redirectPort": "Redirect port",
-        "allowConnectionFromLan": "Share VPN in local network"
+        "allowConnectionFromLan": "Share VPN in local network",
+        "windowsVpnDescription": "VPN mode captures traffic from all applications, including those that ignore the system proxy. Only your explicit routing exceptions go directly. Windows asks for administrator permission when Marten starts.",
+        "windowsSystemProxyDescription": "System proxy applies only to applications that support the Windows proxy setting. Other applications and some UDP traffic can connect directly. Select VPN to route application traffic through the tunnel.",
+        "windowsProxyDescription": "Proxy-only mode does not capture application traffic automatically. Configure the proxy in each application, or select VPN for system-wide tunneling."
       },
       "tlsTricks": {
         "title": "TLS tricks",
@@ -586,6 +653,9 @@
     "connected": "Connected",
     "disconnect": "Disconnect",
     "disconnecting": "Disconnecting...",
+    "trafficBlocked": "Traffic blocked",
+    "disableProtection": "Disable protection",
+    "protectionReleaseFailed": "Traffic protection could not be disabled. Try again. You can still connect through the VPN.",
     "reconnect": "Reconnect",
     "reconnectMsg": "Reconnecting for taking into account the changes..."
   },
@@ -598,6 +668,9 @@
       "connectionError": "Connection error",
       "startFailedMsg": "Could not start the connection. Check your internet connection and try again.",
       "networkExtensionUnavailableMsg": "Packet Tunnel is unavailable in iPhone Simulator. Test the VPN connection on a physical iPhone.",
+      "ordinaryRouteChoiceTitle": "Choose an ordinary route?",
+      "ordinaryRouteChoiceMsg": "This route no longer advertises the protected mode. Continue with an ordinary connection for this choice?",
+      "protectedRouteUnavailableMsg": "The protected route is unavailable. If you changed servers while the feature was off, select the server again after turning it on. Otherwise, refresh the subscription or explicitly choose an ordinary route.",
       "selectedRouteFailedMsg": "The selected server is unavailable. Connection was stopped.",
       "badCertificate": "Bad certificate"
     },

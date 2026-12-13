@@ -45,7 +45,8 @@ class CoreProcessCallSiteSourceGuardTest {
 
         assertTrue("native diagnostics update must be ignored for a dead core generation", update.contains("owner.lifetime.acceptsCallbacks()"))
         assertTrue("network candidates may be selected only after route verification", update.contains("if (Settings.strictVpnRouteVerified)"))
-        assertTrue("the user opt-out is read from Flutter preferences", update.contains("getBoolean(\"flutter.enable_analytics\", true)"))
+        assertTrue("the forwarded Flutter opt-out defaults to enabled only with current-version explicit crash-report consent", update.contains("val optIn = (enabled ?: true) && app.marten.client.crashreporting.EarlyCrashReports.hasConsent(Application.application)"))
+        assertFalse("native diagnostics must not read the retired Flutter preference directly", update.contains("getBoolean(\"flutter.enable_analytics\", true)"))
         assertTrue("the diagnostics IPC carries both opt-in and the candidate VPN Network", update.contains("putBoolean(\"enabled\", optIn)") && update.contains("putParcelable(\"network\", verifiedNetwork)"))
 
         val bindNetwork = diagnostics.indexOf("connectivity.bindProcessToNetwork(network)")
@@ -60,8 +61,12 @@ class CoreProcessCallSiteSourceGuardTest {
         assertTrue("a verified Started publication requests core diagnostics only after recording verified ownership", started.indexOf("Settings.strictVpnRouteVerified = true") in 0 until started.indexOf("Mobile.updateCrashReporting()"))
         assertTrue("Flutter persists opt-in before forwarding it to the core process", analyticsEnable.indexOf("setBool(enableAnalyticsPrefKey, true)") in 0 until analyticsEnable.indexOf("_updateAndroidCoreCollection(true)"))
         val admissionCheck = analyticsInitialize.indexOf("invokeMethod<bool>('is_crash_reporting_admitted')")
-        val firebaseConstruction = analyticsInitialize.indexOf("Firebase.initializeApp()")
-        assertTrue("Android opt-in defers Firebase until exact current native VPN admission", admissionCheck >= 0 && firebaseConstruction > admissionCheck)
+        val firebaseEgressGate = analyticsInitialize.indexOf("strictVpnEgressGate.run('crash reporting initialization'")
+        val firebaseInitialization = analyticsInitialize.indexOf("initializeOptionalFirebase(_preferences)")
+        assertTrue(
+            "Android opt-in waits for exact current native VPN admission before Firebase initialization through the strict egress gate",
+            admissionCheck >= 0 && firebaseEgressGate > admissionCheck && firebaseInitialization > firebaseEgressGate,
+        )
         assertTrue("native admission combines approved diagnostics networking and a verified VPN route", platformAdmission.contains("NativeCrashDiagnostics.isNetworkAdmissionAllowed()") && platformAdmission.contains("BoxService.hasVerifiedRouteForOptionalBackgroundWork()"))
         assertTrue("Flutter persists opt-out before disabling the core process collection", analyticsDisable.indexOf("setBool(enableAnalyticsPrefKey, false)") in 0 until analyticsDisable.indexOf("_updateAndroidCoreCollection(false)"))
         assertTrue("native phase reports require admitted network", nativeLogPhase.contains("if (!networkAdmissionAllowed) return"))

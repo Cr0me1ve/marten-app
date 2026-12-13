@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:marten/core/logger/logger.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/core/router/adaptive_layout/my_adaptive_layout.dart';
 import 'package:marten/core/router/bottom_sheets/bottom_sheets_notifier.dart';
 import 'package:marten/core/router/go_router/helper/active_breakpoint_notifier.dart';
@@ -14,10 +15,12 @@ import 'package:marten/features/intro/widget/intro_page.dart';
 import 'package:marten/features/log/overview/logs_page.dart';
 import 'package:marten/features/per_app_proxy/overview/per_app_proxy_page.dart';
 import 'package:marten/features/per_app_proxy/overview/subscription_bypass_page.dart';
+import 'package:marten/features/per_app_proxy/overview/windows_app_bypass_page.dart';
 import 'package:marten/features/profile/details/profile_details_page.dart';
 import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
 import 'package:marten/features/profile/overview/profiles_page.dart';
 import 'package:marten/features/proxy/overview/proxies_overview_page.dart';
+import 'package:marten/features/routing/overview/destination_bypass_page.dart';
 import 'package:marten/features/settings/overview/sections/dns_options_page.dart';
 import 'package:marten/features/settings/overview/sections/general_page.dart';
 import 'package:marten/features/settings/overview/sections/inbound_options_page.dart';
@@ -65,7 +68,8 @@ class RoutingConfigNotifier extends _$RoutingConfigNotifier {
     if (isMobileBreakpoint == null) return loadingConfig;
     return RoutingConfig(
       redirect: (context, state) {
-        final introCompleted = ref.read(Preferences.introCompleted);
+        final introCompleted =
+            ref.read(Preferences.introCompleted) && ref.read(Preferences.privacyDisclosure) == privacyDisclosureVersion;
         final isIntro = state.matchedLocation == '/intro';
         // fix path-parameters for deep link
         String? url;
@@ -203,6 +207,19 @@ class RoutingConfigNotifier extends _$RoutingConfigNotifier {
                       pageBuilder: (_, state) =>
                           customTransition(TransitionType.slide, state.pageKey, const RouteOptionsPage()),
                       routes: <GoRoute>[
+                        if (PlatformUtils.isWindows)
+                          GoRoute(
+                            name: 'windowsAppBypass',
+                            path: '/windows-app-bypass',
+                            pageBuilder: (_, state) =>
+                                customTransition(TransitionType.slide, state.pageKey, const WindowsAppBypassPage()),
+                          ),
+                        GoRoute(
+                          name: 'destinationBypass',
+                          path: '/destination-bypass',
+                          pageBuilder: (_, state) =>
+                              customTransition(TransitionType.slide, state.pageKey, const DestinationBypassPage()),
+                        ),
                         GoRoute(
                           name: 'perAppProxy',
                           path: '/per-app-proxy',

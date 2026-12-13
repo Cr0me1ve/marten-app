@@ -162,9 +162,13 @@ class IcmpResilienceSourceGuardTest {
     }
 
     @Test
-    fun `VPN service constructs BoxService only after Android attaches its base context`() {
+    fun `VPN service lazily constructs BoxService after Android attaches its base context`() {
         val source = sourceFile("VPNService.kt")
         val onCreate = functionBody(source, "onCreate")
+        val getOrCreate = functionBody(source, "getOrCreateService")
+        val onStartCommand = functionBody(source, "onStartCommand")
+        val onBindStart = source.indexOf("override fun onBind(")
+        val onBind = source.substring(onBindStart, source.indexOf("override fun onDestroy(", onBindStart))
         val onDestroy = functionBody(source, "onDestroy")
 
         assertTrue(Regex("private\\s+lateinit\\s+var\\s+service\\s*:\\s*BoxService").containsMatchIn(source))
@@ -174,10 +178,17 @@ class IcmpResilienceSourceGuardTest {
                 .containsMatchIn(source),
         )
 
-        val superCreate = onCreate.indexOf("super.onCreate()")
-        val serviceCreate = onCreate.indexOf("service = BoxService(this, this)")
-        assertTrue("VPNService must call the Android lifecycle before resolving BoxService dependencies", superCreate >= 0)
-        assertTrue("BoxService construction must follow super.onCreate", serviceCreate > superCreate)
+        assertTrue("VPNService must attach its Android base context before any owner can be created", onCreate.contains("super.onCreate()"))
+        assertFalse("passive VPN service creation must not initialize BoxService", onCreate.contains("BoxService("))
+        assertTrue("the lazy owner factory must guard construction with lateinit state", getOrCreate.contains("if (!::service.isInitialized)"))
+        assertTrue("the owner must be constructed with the attached VPN service context", getOrCreate.contains("service = BoxService(this, this)"))
+        val startPromotion = onStartCommand.indexOf("ServiceNotification.promote(this)")
+        val startedOwner = onStartCommand.indexOf("getOrCreateService().onStartCommand")
+        val frameworkBind = onBind.indexOf("super.onBind(intent)")
+        val lazyBind = onBind.indexOf("getOrCreateService().onBind(intent)")
+        assertTrue("started commands must promote before constructing their lifecycle owner", startPromotion >= 0 && startedOwner > startPromotion)
+        assertTrue("VPN bind must ask Android first so passive framework binding remains possible", frameworkBind >= 0 && lazyBind > frameworkBind)
+        assertFalse("passive VPN bind must not promote foreground presentation", onBind.contains("ServiceNotification.promote"))
 
         val destroyGuard = onDestroy.indexOf("if (::service.isInitialized)")
         val serviceDestroy = onDestroy.indexOf("service.onDestroy()")
@@ -189,9 +200,13 @@ class IcmpResilienceSourceGuardTest {
     }
 
     @Test
-    fun `proxy service constructs BoxService only after Android attaches its base context`() {
+    fun `proxy service lazily constructs BoxService after Android attaches its base context`() {
         val source = sourceFile("ProxyService.kt")
         val onCreate = functionBody(source, "onCreate")
+        val getOrCreate = functionBody(source, "getOrCreateService")
+        val onStartCommand = functionBody(source, "onStartCommand")
+        val onBindStart = source.indexOf("override fun onBind(")
+        val onBind = source.substring(onBindStart, source.indexOf("override fun onDestroy(", onBindStart))
         val onDestroy = functionBody(source, "onDestroy")
 
         assertTrue(Regex("private\\s+lateinit\\s+var\\s+service\\s*:\\s*BoxService").containsMatchIn(source))
@@ -201,10 +216,15 @@ class IcmpResilienceSourceGuardTest {
                 .containsMatchIn(source),
         )
 
-        val superCreate = onCreate.indexOf("super.onCreate()")
-        val serviceCreate = onCreate.indexOf("service = BoxService(this, this)")
-        assertTrue("ProxyService must call the Android lifecycle before resolving BoxService dependencies", superCreate >= 0)
-        assertTrue("BoxService construction must follow super.onCreate", serviceCreate > superCreate)
+        assertTrue("ProxyService must attach its Android base context before any owner can be created", onCreate.contains("super.onCreate()"))
+        assertFalse("passive proxy service creation must not initialize BoxService", onCreate.contains("BoxService("))
+        assertTrue("the lazy owner factory must guard construction with lateinit state", getOrCreate.contains("if (!::service.isInitialized)"))
+        assertTrue("the owner must be constructed with the attached proxy service context", getOrCreate.contains("service = BoxService(this, this)"))
+        val startPromotion = onStartCommand.indexOf("ServiceNotification.promote(this)")
+        val startedOwner = onStartCommand.indexOf("getOrCreateService().onStartCommand")
+        assertTrue("started commands must promote before constructing their lifecycle owner", startPromotion >= 0 && startedOwner > startPromotion)
+        assertTrue("proxy binding must lazily create the owner only for a bind", onBind.contains("getOrCreateService().onBind(intent)"))
+        assertFalse("passive proxy bind must not promote foreground presentation", onBind.contains("ServiceNotification.promote"))
 
         val destroyGuard = onDestroy.indexOf("if (::service.isInitialized)")
         val serviceDestroy = onDestroy.indexOf("service.onDestroy()")
@@ -761,9 +781,9 @@ class IcmpResilienceSourceGuardTest {
         val source = sourceFile("BoxService.kt")
         val cleanup = functionBody(source, "closeMobileCoreAndAwaitTunQuiescence")
         val admissionSeal = cleanup.indexOf("tunDescriptorAdmissionClosed = true")
-        val retain = cleanup.indexOf("val failClosedVpnInstalled = ensurePhysicalFailClosedVpn(reason)")
-        val coreClose = cleanup.indexOf("MobileCoreCloser.closeBlocking(reason)")
-        val platformRetirement = cleanup.indexOf("val platformVpnRetired = when {")
+        val retain = cleanup.indexOf("val failClosedVpnInstalled = recoveryStep(trace, RecoveryTrace.Stage.BLOCKER")
+        val coreClose = cleanup.indexOf("val closeCompleted = recoveryStep(trace, RecoveryTrace.Stage.CORE_CLOSE")
+        val platformRetirement = cleanup.indexOf("val retirementOutcome = recoveryStep(trace, RecoveryTrace.Stage.VPN_RELEASE")
         val recoveryBarrier = cleanup.indexOf("failClosedVpnInstalled && isFailClosedTunBarrierActive()")
         val platformRetirementCall = cleanup.indexOf("retirePlatformVpnSessionAfterCoreStop(", platformRetirement)
         val descriptorClose = cleanup.indexOf("closeTunFileDescriptor()", platformRetirementCall)
@@ -824,14 +844,14 @@ class IcmpResilienceSourceGuardTest {
         assertTrue(
             "recovery branch must retain the full-route sink under the current active-session predicate",
             cleanup.contains("fun retainVpnForActiveSession(): Boolean") &&
-                cleanup.contains("val retirementOutcome = when") &&
+                cleanup.contains("val retirementOutcome = recoveryStep(trace, RecoveryTrace.Stage.VPN_RELEASE") &&
                 cleanup.contains("val platformVpnRetained = retirementOutcome == PlatformVpnRetirementOutcome.RETAINED") &&
-                cleanup.contains("PlatformVpnRetirementOutcome.RETAINED ->\n                failClosedVpnInstalled && isFailClosedTunBarrierActive()"),
+                Regex("PlatformVpnRetirementOutcome\\.RETAINED\\s*->\\s*failClosedVpnInstalled && isFailClosedTunBarrierActive\\(\\)").containsMatchIn(cleanup),
         )
         assertTrue(
             "only the non-retained terminal branch may close the descriptor",
-            cleanup.contains("if (platformVpnRetained) {") &&
-                cleanup.contains("} else {\n            closeTunFileDescriptor()"),
+                cleanup.contains("if (platformVpnRetained) {") &&
+                Regex("} else \\{\\s*closeTunFileDescriptor\\(\\)").containsMatchIn(cleanup),
         )
 
         val stopService = functionBody(source, "stopService")
@@ -1008,7 +1028,7 @@ class IcmpResilienceSourceGuardTest {
         val cleanup = functionBody(source, "closeMobileCoreAndAwaitTunQuiescence")
         assertTrue(
             "closeMobileCoreAndAwaitTunQuiescence must forward serviceStopping into awaitTunRuntimeQuiescence",
-            cleanup.contains("awaitTunRuntimeQuiescence(\n                reason,\n                serviceStopping,"),
+            Regex("awaitTunRuntimeQuiescence\\(\\s*reason,\\s*serviceStopping,").containsMatchIn(cleanup),
         )
         val stopService = functionBody(source, "stopService")
         assertTrue(
@@ -1296,35 +1316,57 @@ class IcmpResilienceSourceGuardTest {
             "requestCoreRecovery(\"network route recovery found an unhealthy core:",
             networkRouteUnhealthy,
         )
-        val networkReset = networkRouteRecovery.indexOf("Mobile.resetNetwork()")
-        val resetFailure = networkRouteRecovery.indexOf("if (resetResult.isFailure)", networkReset)
+        val unhealthyRequestEnd = networkRouteRecovery.indexOf(")", requestFromCoreUnhealthy)
+        val unhealthyRequest = if (requestFromCoreUnhealthy >= 0 && unhealthyRequestEnd > requestFromCoreUnhealthy) {
+            networkRouteRecovery.substring(requestFromCoreUnhealthy, unhealthyRequestEnd + 1)
+        } else ""
+        val networkTransition = networkRouteRecovery.indexOf(
+            "synchronizeNetworkTransition(generation, forceTurncoatCarrier)",
+        )
+        val resetFailure = networkRouteRecovery.indexOf("if (resetResult.isFailure)", networkTransition)
         val requestFromResetFailure = networkRouteRecovery.indexOf(
-            "requestCoreRecovery(\"native ${'$'}resetKind failed during ${'$'}reason\")",
+            "requestCoreRecovery(\"native ${'$'}resetKind failed during ${'$'}reason\"",
             resetFailure,
         )
+        val resetFailureRequestEnd = networkRouteRecovery.indexOf(")", requestFromResetFailure)
+        val resetFailureRequest = if (requestFromResetFailure >= 0 && resetFailureRequestEnd > requestFromResetFailure) {
+            networkRouteRecovery.substring(requestFromResetFailure, resetFailureRequestEnd + 1)
+        } else ""
         val routeAttempt = networkRouteRecovery.indexOf("routeAttempt += 1")
         val requestFromFallback = networkRouteRecovery.indexOf("requestCoreRecovery(", routeAttempt)
+        val fallbackRequestEnd = networkRouteRecovery.indexOf(")", requestFromFallback)
+        val fallbackRequest = if (requestFromFallback >= 0 && fallbackRequestEnd > requestFromFallback) {
+            networkRouteRecovery.substring(requestFromFallback, fallbackRequestEnd + 1)
+        } else ""
         val boundedFallback = networkRouteRecovery.indexOf("result.requiresCoreRecovery && routeAttempt >= 2", routeAttempt)
         val boundedMax = networkRouteRecovery.indexOf("routeAttempt >= NETWORK_ROUTE_RECOVERY_MAX_ATTEMPTS", boundedFallback)
         assertTrue(
             "recoverNetworkRoute must escalate unhealthy core to core recovery",
-            networkRouteUnhealthy >= 0 && requestFromCoreUnhealthy > networkRouteUnhealthy,
+            networkRouteUnhealthy >= 0 && requestFromCoreUnhealthy > networkRouteUnhealthy &&
+                unhealthyRequest.contains("expectedNetworkGeneration = generation"),
         )
         assertTrue(
-            "recoverNetworkRoute must escalate a failed in-place network reset through recovery admission",
-            networkReset >= 0 && resetFailure > networkReset && requestFromResetFailure > resetFailure,
+            "recoverNetworkRoute must escalate a failed native epoch transition through recovery admission",
+            networkTransition >= 0 && resetFailure > networkTransition && requestFromResetFailure > resetFailure &&
+                resetFailureRequest.contains("expectedNetworkGeneration = generation"),
         )
         assertTrue(
             "recoverNetworkRoute must use bounded fresh-proof failures before requesting core recovery",
             routeAttempt >= 0 &&
                 boundedFallback > routeAttempt && boundedMax > boundedFallback &&
                 requestFromFallback > boundedMax &&
-                requestFromFallback > requestFromCoreUnhealthy,
+                requestFromFallback > requestFromCoreUnhealthy &&
+                fallbackRequest.contains("expectedNetworkGeneration = generation"),
         )
         assertFalse("recoverNetworkRoute must not launch core recovery directly", networkRouteRecovery.contains("launchCoreRecovery("))
         val request = functionBody(source, "requestCoreRecovery")
-        assertTrue(request.contains("if (launchCoreRecovery(reason, generation)) return true"))
-        assertTrue(request.contains("if (launchCoreRecovery(reason, generation)) {"))
+        val tryLaunch = request.indexOf("fun tryLaunch(): Boolean = synchronized(lifecycleLock)")
+        val admittedLaunch = request.indexOf("currentNetwork() && launchCoreRecovery(reason, generation)", tryLaunch)
+        assertTrue(
+            "immediate and deferred admission must share the lock-protected network/start generation predicate",
+            tryLaunch >= 0 && admittedLaunch > tryLaunch &&
+                request.contains("if (tryLaunch()) return true") && request.contains("if (tryLaunch()) {"),
+        )
     }
 
     @Test
@@ -1332,11 +1374,11 @@ class IcmpResilienceSourceGuardTest {
         val source = sourceFile("BoxService.kt")
         val request = functionBody(source, "requestCoreRecovery")
         val retryAssignment = Regex("coreRecoveryAdmissionRetryJob\\s*=\\s*scheduled").findAll(request).count()
-        val loop = request.indexOf("while (currentCoroutineContext().isActive && shouldWatchCore(generation))")
+        val loop = request.indexOf("while (currentCoroutineContext().isActive && shouldWatchCore(generation) && currentNetwork())")
         val retryDelay = request.indexOf("val retryDelayMs = coreRecoveryAdmissionRetryDelayMs(", loop)
         val interactivePolicy = request.indexOf("deviceInteractive = Application.powerManager.isInteractive", retryDelay)
         val eventWait = request.indexOf("ServiceLifecycleOwnership.awaitNativeRecoveryAdmissionChange(", interactivePolicy)
-        val retryLaunch = request.indexOf("if (launchCoreRecovery(reason, generation))", eventWait)
+        val retryLaunch = request.indexOf("if (tryLaunch())", eventWait)
         val retryStart = request.indexOf("scheduled.start()", retryLaunch)
 
         assertTrue(request.contains("if (coreRecoveryAdmissionRetryJob?.isActive == true)"))
@@ -1351,6 +1393,11 @@ class IcmpResilienceSourceGuardTest {
         assertTrue(request.contains("core recovery admission remains pending"))
         assertTrue(request.contains("core recovery admission waiting for lifecycle release with sparse fallback"))
         assertTrue(request.contains("scheduled.invokeOnCompletion"))
+        assertTrue(
+            "the deferred retry must use the same lock-protected, current-network launch gate as immediate admission",
+            request.contains("fun tryLaunch(): Boolean = synchronized(lifecycleLock)") &&
+                request.contains("currentNetwork() && launchCoreRecovery(reason, generation)"),
+        )
 
         val stopWatchdog = functionBody(source, "stopCoreWatchdog")
         val markStarted = functionBody(source, "markCoreRuntimeStarted")
@@ -1378,8 +1425,9 @@ class IcmpResilienceSourceGuardTest {
         )
         assertTrue(
             "the one native close worker must be lifecycle-exclusive",
-            closer.contains("MobileCoreLifecycle.run") &&
-                closer.contains("Mobile.close(4L)"),
+            closer.contains("trace.span(RecoveryTrace.Stage.CLOSE_GATE)") &&
+                closer.contains("MobileCoreLifecycle.run") &&
+                closer.contains("trace.call(RecoveryTrace.Stage.CORE_CLOSE) { Mobile.close(4L, trace) }"),
         )
         assertTrue(
             "the close worker must own the blocking lifecycle bridge rather than callers",

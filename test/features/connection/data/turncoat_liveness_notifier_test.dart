@@ -89,68 +89,62 @@ void main() {
       );
     });
 
-    test('terminal states can release startup waiters', () {
-      expect(isTerminalTurncoatLivenessState(const TurncoatLivenessState(inUse: true)), isFalse);
-      expect(isTerminalTurncoatLivenessState(const TurncoatLivenessState(inUse: true, live: true)), isTrue);
-      expect(isTerminalTurncoatLivenessState(const TurncoatLivenessState(inUse: true, timedOut: true)), isTrue);
-      expect(isTerminalTurncoatLivenessState(const TurncoatLivenessState()), isTrue);
-    });
-
-    test('armed TURNcoat startup wait does not finish before first runtime marker', () {
-      expect(isTerminalTurncoatStartupWaitState(const TurncoatLivenessState(), armedForTurncoat: true), isFalse);
-      expect(
-        isTerminalTurncoatStartupWaitState(const TurncoatLivenessState(inUse: true), armedForTurncoat: true),
-        isFalse,
-      );
-    });
-
-    test('startup wait still finishes for non-TURNcoat, live, and timeout states', () {
-      expect(isTerminalTurncoatStartupWaitState(const TurncoatLivenessState(), armedForTurncoat: false), isTrue);
-      expect(
-        isTerminalTurncoatStartupWaitState(
-          const TurncoatLivenessState(inUse: true, live: true),
-          armedForTurncoat: true,
+    group('carrier and backend evidence are separate startup contracts', () {
+      final scenarios = [
+        (
+          name: 'idle before first marker',
+          state: const TurncoatLivenessState(),
+          terminal: true,
+          startup: false,
+          route: false,
         ),
-        isTrue,
-      );
-      expect(
-        isTerminalTurncoatStartupWaitState(
-          const TurncoatLivenessState(inUse: true, timedOut: true),
-          armedForTurncoat: true,
+        (
+          name: 'carrier pending',
+          state: const TurncoatLivenessState(inUse: true),
+          terminal: false,
+          startup: false,
+          route: false,
         ),
-        isTrue,
-      );
-    });
-
-    test('selected-route waiter requires live carrier and backend traffic from the same generation', () {
-      expect(
-        isTerminalTurncoatStartupRouteWaitState(
-          const TurncoatLivenessState(inUse: true, live: true),
-          armedForTurncoat: true,
+        (
+          name: 'live carrier without backend RX',
+          state: const TurncoatLivenessState(inUse: true, live: true),
+          terminal: true,
+          startup: true,
+          route: false,
         ),
-        isFalse,
-      );
-      expect(
-        isTerminalTurncoatStartupRouteWaitState(
-          const TurncoatLivenessState(inUse: true, routeActive: true),
-          armedForTurncoat: true,
+        (
+          name: 'backend RX without live carrier',
+          state: const TurncoatLivenessState(inUse: true, routeActive: true),
+          terminal: false,
+          startup: false,
+          route: false,
         ),
-        isFalse,
-      );
-      expect(
-        isTerminalTurncoatStartupRouteWaitState(
-          const TurncoatLivenessState(inUse: true, live: true, routeActive: true),
-          armedForTurncoat: true,
+        (
+          name: 'live carrier and backend RX',
+          state: const TurncoatLivenessState(inUse: true, live: true, routeActive: true),
+          terminal: true,
+          startup: true,
+          route: true,
         ),
-        isTrue,
-      );
-      expect(
-        isTerminalTurncoatStartupRouteWaitState(
-          const TurncoatLivenessState(inUse: true, timedOut: true),
-          armedForTurncoat: true,
+        (
+          name: 'startup timed out',
+          state: const TurncoatLivenessState(inUse: true, timedOut: true),
+          terminal: true,
+          startup: true,
+          route: true,
         ),
-        isTrue,
-      );
+      ];
+      for (final scenario in scenarios) {
+        test(scenario.name, () {
+          expect(isTerminalTurncoatLivenessState(scenario.state), scenario.terminal);
+          expect(isTerminalTurncoatStartupWaitState(scenario.state, armedForTurncoat: true), scenario.startup);
+          expect(isTerminalTurncoatStartupRouteWaitState(scenario.state, armedForTurncoat: true), scenario.route);
+          if (!scenario.state.inUse) {
+            expect(isTerminalTurncoatStartupWaitState(scenario.state, armedForTurncoat: false), isTrue);
+            expect(isTerminalTurncoatStartupRouteWaitState(scenario.state, armedForTurncoat: false), isTrue);
+          }
+        });
+      }
     });
 
     test('does not treat config dumps as active TURNcoat usage', () {

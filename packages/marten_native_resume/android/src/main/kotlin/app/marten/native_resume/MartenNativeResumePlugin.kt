@@ -104,7 +104,8 @@ class MartenNativeResumePlugin : FlutterPlugin, MethodChannel.MethodCallHandler 
             }
 
             "clear" -> {
-                { NativeResumeConfigPublisher.clear(context); true }
+                val request = NativeResumeConfigPublisher.prepareClearRequest();
+                { NativeResumeConfigPublisher.clear(context, request); true }
             }
 
             else -> return result.notImplemented()

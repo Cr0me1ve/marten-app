@@ -3,21 +3,19 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marten/features/profile/data/subscription_content_adapter.dart';
 
-Map<String, dynamic> _xrayProfile(int index, String remarks, bool keepRemark) {
-  final vlessTag = 'vless-$index';
-  final singleTag = 'single-$index';
-
+Map<String, dynamic> _xrayProfile({required int index, String? remarks}) {
+  final primaryTag = 'vless-$index';
+  final secondaryTag = 'single-$index';
   return {
-    if (keepRemark) 'remarks': remarks,
+    if (remarks != null) 'remarks': remarks,
     'inbounds': [
-      {'tag': 'incoming-$index', 'protocol': 'dokodemo-door'},
+      {'tag': 'socks-$index', 'protocol': 'dokodemo-door'},
       {'tag': 'loopback-$index', 'protocol': 'loopback'},
-      {'tag': 'service-$index', 'protocol': 'service'},
     ],
     'outbounds': [
       {
         'protocol': 'vless',
-        'tag': vlessTag,
+        'tag': primaryTag,
         'settings': {
           'vnext': [
             {
@@ -32,7 +30,7 @@ Map<String, dynamic> _xrayProfile(int index, String remarks, bool keepRemark) {
       },
       {
         'protocol': 'vless',
-        'tag': singleTag,
+        'tag': secondaryTag,
         'settings': {
           'vnext': [
             {
@@ -52,19 +50,19 @@ Map<String, dynamic> _xrayProfile(int index, String remarks, bool keepRemark) {
         {
           'type': 'field',
           'inboundTag': ['loopback-$index'],
-          'outboundTag': vlessTag,
+          'outboundTag': primaryTag,
         },
-        {'type': 'field', 'outboundTag': vlessTag},
+        {'type': 'field', 'outboundTag': primaryTag},
       ],
       'balancers': [
         {
-          'tag': 'lb-single-$index',
-          'selector': [singleTag],
+          'tag': 'balancer-single-$index',
+          'selector': [secondaryTag],
           'fallbackTag': 'auto',
         },
         {
-          'tag': 'lb-multi-$index',
-          'selector': ['missing', vlessTag, singleTag],
+          'tag': 'balancer-multi-$index',
+          'selector': ['missing', primaryTag, secondaryTag],
           'fallbackTag': 'missing',
         },
       ],
@@ -72,47 +70,208 @@ Map<String, dynamic> _xrayProfile(int index, String remarks, bool keepRemark) {
   };
 }
 
+Map<String, dynamic> _decodeCanonical(String source) =>
+    jsonDecode(SubscriptionContentAdapter.normalize(source)) as Map<String, dynamic>;
+
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  test('converts Xray array entries in order and uniquifies repeated remarks', () {
+    final source = jsonEncode([
+      _xrayProfile(index: 0, remarks: 'Format-Test'),
+      _xrayProfile(index: 1, remarks: 'Format-Test'),
+    ]);
 
-  group('SubscriptionContentAdapter.normalize', () {
-    test('normalizes Xray arrays with deduplicated names and preserves order', () {
-      final source = jsonEncode([_xrayProfile(0, 'Format-Test', true), _xrayProfile(1, 'Format-Test', true)]);
+    final canonical = _decodeCanonical(source);
+    final outbounds = (canonical['outbounds'] as List).cast<Map<String, dynamic>>();
 
-      final normalized = SubscriptionContentAdapter.normalize(source);
-      final decoded = jsonDecode(normalized) as Map<String, dynamic>;
-      final outbounds = decoded['outbounds'] as List<dynamic>;
+    expect(outbounds.map((outbound) => outbound['tag']), ['Format-Test', 'Format-Test (2)']);
+    expect(outbounds.map((outbound) => outbound['type']), orderedEquals(['xray', 'xray']));
+    final converted = outbounds[1]['xconfig'] as Map<String, dynamic>;
+    final routing = converted['routing'] as Map<String, dynamic>;
+    expect(converted, isNot(contains('inbounds')));
+    expect(routing['rules'], hasLength(1));
+    final normalizedOutbounds = (converted['outbounds'] as List).cast<Map<String, dynamic>>();
+    expect(normalizedOutbounds.map((outbound) => outbound['tag']), ['vless-1', 'single-1']);
+    expect((routing['balancers'] as List).cast<Map<String, dynamic>>().map((balancer) => balancer['fallbackTag']), [
+      'single-1',
+      'vless-1',
+    ]);
+  });
 
-      expect(outbounds, hasLength(2));
-      expect((outbounds[0] as Map<String, dynamic>)['tag'], equals('Format-Test'));
-      expect((outbounds[1] as Map<String, dynamic>)['tag'], equals('Format-Test (2)'));
+  test('uses the first proxy outbound as the display name when remarks are absent', () {
+    final source = jsonEncode([_xrayProfile(index: 0)]);
 
-      final second = outbounds[1] as Map<String, dynamic>;
-      expect(second['type'], equals('xray'));
-      final xconfig = second['xconfig'] as Map<String, dynamic>;
-      expect(xconfig.containsKey('inbounds'), isFalse);
-      expect(xconfig['routing']['rules'], hasLength(1));
-      expect(xconfig['outbounds'], isA<List<dynamic>>());
-      final outboundTags = (xconfig['outbounds'] as List<dynamic>)
-          .map((item) => (item as Map<String, dynamic>)['tag'])
-          .toSet();
-      expect(outboundTags, containsAll(['vless-1', 'single-1']));
-      expect(outboundTags, isNot(contains('loopback-out-1')));
+    final outbounds = (_decodeCanonical(source)['outbounds'] as List).cast<Map<String, dynamic>>();
 
-      final balancers = (xconfig['routing']['balancers'] as List<dynamic>).cast<Map<String, dynamic>>();
-      final byTag = {for (final balancer in balancers) balancer['tag'] as String: balancer['fallbackTag']};
-      expect(byTag['lb-single-1'], equals('single-1'));
-      expect(byTag['lb-multi-1'], equals('vless-1'));
+    expect(outbounds.single['tag'], 'vless-0');
+  });
+
+  test('leaves ordinary, malformed, and non-Xray subscription bodies byte-for-byte unchanged', () {
+    const inputs = [
+      '  vless://id@example.test:443#Route  ',
+      '{not-json',
+      '{"outbounds":[{"type":"vless","tag":"native"}]}',
+      '[{"label":"not an Xray config"}]',
+    ];
+
+    for (final input in inputs) {
+      expect(SubscriptionContentAdapter.normalize(input), input, reason: input);
+    }
+  });
+
+  test('keeps usable Xray array entries in order and skips malformed or unsupported entries', () {
+    final mixedArray = jsonEncode([
+      {'name': 'not an Xray profile'},
+      _xrayProfile(index: 0, remarks: 'First'),
+      {
+        'remarks': 'Unsupported only',
+        'outbounds': [
+          {'protocol': 'future-vpn', 'tag': 'future'},
+        ],
+      },
+      _xrayProfile(index: 1, remarks: 'Second'),
+      null,
+    ]);
+
+    final outbounds = (_decodeCanonical(mixedArray)['outbounds'] as List).cast<Map<String, dynamic>>();
+
+    expect(outbounds.map((outbound) => outbound['tag']), ['First', 'Second']);
+  });
+
+  test('removes unusable Xray outbound branches without losing independent valid routes', () {
+    final profile = {
+      'remarks': 'Independent route',
+      'outbounds': [
+        {
+          'protocol': 'vless',
+          'tag': 'usable',
+          'settings': {
+            'vnext': [
+              {
+                'address': '203.0.113.42',
+                'port': 443,
+                'users': [
+                  {'id': '00000000-1111-2222-3333-444455556666', 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+        {'protocol': 'future-vpn', 'tag': 'unsupported'},
+        {
+          'protocol': 'vless',
+          'tag': 'depends-on-unsupported',
+          'proxySettings': {'tag': 'unsupported'},
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'depends-on-missing',
+          'proxySettings': {'tag': 'missing'},
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'cycle-left',
+          'proxySettings': {'tag': 'cycle-right'},
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'cycle-right',
+          'proxySettings': {'tag': 'cycle-left'},
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'dialer-cycle-left',
+          'streamSettings': {
+            'sockopt': {'dialerProxy': 'dialer-cycle-right'},
+          },
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'dialer-cycle-right',
+          'streamSettings': {
+            'sockopt': {'dialerProxy': 'dialer-cycle-left'},
+          },
+          'settings': {'vnext': []},
+        },
+        {
+          'protocol': 'vless',
+          'tag': 'ambiguous',
+          'settings': {'vnext': []},
+        },
+        {'protocol': 'future-vpn', 'tag': 'ambiguous'},
+      ],
+    };
+
+    final outbounds = (_decodeCanonical(jsonEncode([profile]))['outbounds'] as List).cast<Map<String, dynamic>>();
+
+    expect(outbounds, hasLength(1));
+    final converted = outbounds.single['xconfig'] as Map<String, dynamic>;
+    expect((converted['outbounds'] as List).cast<Map<String, dynamic>>().map((outbound) => outbound['tag']), [
+      'usable',
+    ]);
+  });
+
+  test('preserves nested Xray TLS, REALITY, and transport settings', () {
+    const securitySettings = {
+      'network': 'xhttp',
+      'security': 'reality',
+      'realitySettings': {
+        'serverName': 'edge.example.test',
+        'publicKey': 'synthetic-public-key',
+        'shortId': '00112233',
+        'spiderX': '/probe',
+      },
+      'tlsSettings': {
+        'serverName': 'fallback.example.test',
+        'alpn': ['h2', 'http/1.1'],
+        'fingerprint': 'chrome',
+      },
+      'sockopt': {'mark': 17},
+      'xhttpSettings': {'path': '/synthetic', 'mode': 'stream-one'},
+    };
+    final source = jsonEncode([
+      {
+        'remarks': 'Security settings',
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'tag': 'secure-route',
+            'settings': {'vnext': []},
+            'streamSettings': securitySettings,
+          },
+        ],
+      },
+    ]);
+
+    final outbounds = (_decodeCanonical(source)['outbounds'] as List).cast<Map<String, dynamic>>();
+    final converted = outbounds.single['xconfig'] as Map<String, dynamic>;
+    final xrayOutbounds = (converted['outbounds'] as List).cast<Map<String, dynamic>>();
+
+    expect(xrayOutbounds.single['streamSettings'], securitySettings);
+  });
+
+  test('rejects Xray collections with no usable proxy profile', () {
+    final noProxy = jsonEncode({
+      'outbounds': [
+        {'protocol': 'freedom', 'tag': 'direct'},
+        {'protocol': 'loopback', 'tag': 'loopback'},
+      ],
     });
+    final unusableArray = jsonEncode([
+      {'name': 'not an Xray profile'},
+      {
+        'remarks': 'Unsupported only',
+        'outbounds': [
+          {'protocol': 'future-vpn', 'tag': 'future'},
+        ],
+      },
+    ]);
 
-    test('uses derived remarks when source profile has no remarks', () {
-      final source = jsonEncode([_xrayProfile(0, 'unused', false)]);
-      final normalized = SubscriptionContentAdapter.normalize(source);
-      final decoded = jsonDecode(normalized) as Map<String, dynamic>;
-
-      expect((decoded['outbounds'] as List<dynamic>).single, isA<Map<String, dynamic>>());
-      final outbound = (decoded['outbounds'] as List<dynamic>).single as Map<String, dynamic>;
-      expect(outbound['tag'], equals('vless-0'));
-    });
+    expect(() => SubscriptionContentAdapter.normalize(noProxy), throwsFormatException);
+    expect(() => SubscriptionContentAdapter.normalize(unusableArray), throwsFormatException);
   });
 }

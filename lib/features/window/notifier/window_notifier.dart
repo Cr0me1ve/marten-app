@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:marten/core/network/macos_vpn_protection.dart';
+import 'package:marten/core/network/windows_vpn_protection.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/utils/utils.dart';
@@ -122,10 +124,15 @@ class WindowNotifier extends _$WindowNotifier with AppLogger {
     await ref
         .read(connectionNotifierProvider.notifier)
         .abortConnection()
-        .timeout(const Duration(seconds: 2))
+        .timeout(Duration(seconds: Platform.isWindows || Platform.isMacOS ? 30 : 2))
         .catchError((e) {
           loggy.warning("error aborting connection on quit", e);
         });
+    if (windowsVpnProtection.requiresProxy || macosVpnProtection.canDisableProtection) {
+      loggy.warning('VPN protection release unconfirmed; keeping the interface available for explicit release');
+      await show();
+      return;
+    }
     await trayManager.destroy();
     await windowManager.destroy();
   }

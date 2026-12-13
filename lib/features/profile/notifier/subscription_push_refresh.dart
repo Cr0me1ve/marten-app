@@ -7,15 +7,19 @@ import 'package:dio/dio.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:loggy/loggy.dart';
+import 'package:marten/core/analytics/optional_firebase.dart';
 import 'package:marten/core/app_info/app_info_provider.dart';
 import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/directories/directories_provider.dart';
 import 'package:marten/core/http_client/http_client_provider.dart';
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
+import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/features/profile/data/background_profile_refresh_scope.dart';
 import 'package:marten/features/profile/data/profile_auto_update_service.dart';
 import 'package:marten/features/profile/data/profile_data_providers.dart';
@@ -36,12 +40,15 @@ bool _backgroundHandlerRegistered = false;
 final subscriptionPushRefreshServiceProvider = Provider<SubscriptionPushRefreshService>((ref) {
   final service = SubscriptionPushRefreshService(ref);
   ref.onDispose(service.dispose);
+  ref.listen(Preferences.subscriptionPushConsent, (_, _) => unawaited(service.applyConsent()));
+  ref.listen(Preferences.privacyDisclosure, (_, _) => unawaited(service.applyConsent()));
   return service;
 });
 
 abstract interface class SubscriptionPushMessaging {
   Future<void> configure({required bool isIOS});
   Future<String?> getToken();
+  Future<void> disable();
   Stream<RemoteMessage> get messages;
   Stream<String> get tokens;
 }
@@ -55,6 +62,19 @@ final class _FirebaseSubscriptionPushMessaging implements SubscriptionPushMessag
     await FirebaseMessaging.instance.setAutoInitEnabled(true);
     if (isIOS) {
       await FirebaseMessaging.instance.requestPermission(alert: false, badge: false, sound: false);
+    }
+  }
+
+  @override
+  Future<void> disable() async {
+    if (Firebase.apps.isEmpty) return;
+    await FirebaseMessaging.instance.setAutoInitEnabled(false);
+    try {
+      await FirebaseMessaging.instance.deleteToken();
+    } finally {
+      if (_isIOS) {
+        await const MethodChannel('app.marten.client/optional_firebase').invokeMethod<void>('unregister_push');
+      }
     }
   }
 
@@ -102,6 +122,8 @@ class SubscriptionPushRefreshService with WidgetsBindingObserver, AppLogger {
   StreamSubscription<dynamic>? _profilesSub;
   Future<void>? _initialization;
   Future<void>? _registration;
+  Future<void>? _revocation;
+  bool _suspended = false;
   String? _pendingToken;
   final Map<String, String> _registeredProfiles = {};
   final Map<String, ({String fingerprint, CancelToken token})> _activeRegistrations = {};
@@ -110,9 +132,53 @@ class SubscriptionPushRefreshService with WidgetsBindingObserver, AppLogger {
   bool _initialized = false;
   bool _disposed = false;
 
-  bool get _canWork => !_disposed && _isMobile && !strictVpnEgressGate.isSealed;
+  bool get _hasConsent {
+    final prefs = _ref.read(sharedPreferencesProvider).valueOrNull;
+    return prefs != null && hasSubscriptionPushConsent(prefs);
+  }
+
+  bool get _canWork => !_disposed && !_suspended && _isMobile && _hasConsent && !strictVpnEgressGate.isSealed;
+
+  Future<void> applyConsent() {
+    if (_disposed || !_isMobile) return Future<void>.value();
+    if (_hasConsent) return initialize();
+    _suspended = true;
+    for (final registration in _activeRegistrations.values) {
+      registration.token.cancel();
+    }
+    final active = _revocation;
+    if (active != null) return active;
+    final operation = _revokeConsent();
+    final tracked = operation.whenComplete(() => _revocation = null);
+    _revocation = tracked;
+    return tracked;
+  }
+
+  Future<void> _revokeConsent() async {
+    await _cancelSubscriptions();
+    // A new opt-in cannot race the old token request or delete its new token.
+    final pending = <Future<void>>[
+      if (_initialization != null) _initialization!,
+      if (_registration != null) _registration!,
+    ];
+    if (pending.isNotEmpty) await Future.wait(pending);
+    _initialized = false;
+    _pendingToken = null;
+    _registeredProfiles.clear();
+    _registrationRequested = false;
+    _registrationPending = true;
+    try {
+      await _messaging.disable().timeout(_tokenTimeout);
+    } catch (error) {
+      _logOptionalFailure(error);
+    }
+  }
 
   Future<void> initialize({bool debug = false}) {
+    if (_disposed || !_isMobile || !_hasConsent) return Future<void>.value();
+    final revoking = _revocation;
+    if (revoking != null) return revoking.then((_) => initialize(debug: debug));
+    _suspended = false;
     if (!_canWork) return Future<void>.value();
     final inFlight = _initialization;
     if (inFlight != null) return inFlight;
@@ -390,6 +456,8 @@ Future<void> subscriptionRefreshPushBackgroundHandler(RemoteMessage message) asy
   WidgetsFlutterBinding.ensureInitialized();
   DartPluginRegistrant.ensureInitialized();
   final preferences = await SharedPreferences.getInstance();
+  await preferences.reload();
+  if (!hasSubscriptionPushConsent(preferences)) return;
   if (PlatformUtils.isAndroid && !(preferences.getBool('strict_vpn_route_verified') ?? false)) {
     // A headless engine may share the VPN app process. Never initialize
     // Firebase unless native Android has proved the current VPN data plane;
@@ -425,6 +493,7 @@ Future<void> handleSubscriptionRefreshPushData(Ref ref, Map<String, dynamic> dat
   if (bindingId == null) return;
 
   final prefs = ref.read(sharedPreferencesProvider).requireValue;
+  if (!hasSubscriptionPushConsent(prefs)) return;
   final profilesRepo = await ref.read(profileRepositoryProvider.future);
   if (isCurrent?.call() == false) return;
   final profileId = await _profileIdForPushBinding(prefs, profilesRepo, bindingId);
@@ -440,6 +509,7 @@ Future<void> handleSubscriptionRefreshPushDataInContainer(
   if (bindingId == null) return;
 
   final prefs = container.read(sharedPreferencesProvider).requireValue;
+  if (!hasSubscriptionPushConsent(prefs)) return;
   final profilesRepo = await container.read(profileRepositoryProvider.future);
   final profileId = await _profileIdForPushBinding(prefs, profilesRepo, bindingId);
   if (profileId == null) return;
@@ -528,7 +598,7 @@ Uri? pushTokenRegistrationUrlFor(String url) {
 Future<bool> _ensureFirebaseInitialized({bool debug = false}) async {
   try {
     if (Firebase.apps.isEmpty) {
-      await Firebase.initializeApp();
+      await initializeOptionalFirebase(await SharedPreferences.getInstance());
     }
     return true;
   } catch (error, stackTrace) {

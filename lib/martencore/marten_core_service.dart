@@ -20,17 +20,21 @@ import 'package:marten/martencore/core_interface/core_interface.dart';
 import 'package:marten/martencore/core_interface/core_interface_wrapper_stub.dart'
     if (dart.library.io) 'package:marten/martencore/core_interface/core_interface_wrapper.dart';
 import 'package:marten/martencore/core_log_deduplicator.dart';
+import 'package:marten/martencore/core_operation_cancellation.dart';
 import 'package:marten/martencore/generated/v2/hcommon/common.pb.dart';
 import 'package:marten/martencore/generated/v2/hcore/hcore.pb.dart';
 import 'package:marten/martencore/generated/v2/hcore/hcore_service.pbgrpc.dart';
 import 'package:marten/martencore/init_signal.dart';
 import 'package:marten/martencore/single_stream_subscription_registry.dart';
+import 'package:marten/martencore/ui_observation_owner.dart';
 import 'package:marten/singbox/model/core_status.dart';
 import 'package:marten/singbox/model/singbox_config_option.dart';
 import 'package:marten/utils/custom_loggers.dart';
 import 'package:marten/utils/platform_utils.dart';
 import 'package:meta/meta.dart';
 import 'package:rxdart/rxdart.dart';
+
+export 'package:marten/martencore/core_operation_cancellation.dart';
 
 typedef UrlTestDelaySnapshot = ({String tag, int? delay, DateTime? testedAt});
 
@@ -155,12 +159,28 @@ List<T> boundedCoreLogSnapshot<T>(List<T> values, {int limit = 1000}) {
   return List<T>.unmodifiable(values.getRange(start, values.length));
 }
 
+class _UrlTestOperation {
+  _UrlTestOperation(this.client, this.generation);
+  final CoreClient client;
+  final int generation;
+  bool retired = false;
+  Future<void> Function()? cancelRequest;
+
+  void retire() {
+    if (retired) return;
+    retired = true;
+    final cancel = cancelRequest;
+    if (cancel != null) unawaited(Future<void>.sync(cancel).catchError((Object _) {}));
+  }
+}
+
 class MartenCoreService with InfraLogger {
   MartenCoreService(this.ref, {CoreInterface? core}) : core = core ?? getCoreInterface();
   final Ref ref;
   static const _foregroundSetupTimeout = Duration(seconds: 14);
   static const _coreStartTimeout = Duration(seconds: 35);
   static const _platformStopTimeout = Duration(seconds: 35);
+  ResponseFuture<CoreInfoResponse>? _macosStartCall;
   static const _outboundInfoSnapshotTimeout = Duration(seconds: 2);
   static const _observationPlatformSnapshotTimeout = Duration(milliseconds: 250);
   static const _coreStatusSnapshotTimeout = Duration(milliseconds: 900);
@@ -201,11 +221,21 @@ class MartenCoreService with InfraLogger {
   bool _frontAttached = true;
   int _frontLifecycleGeneration = 0;
   bool _disposed = false;
+  final _uiObservations = UiObservationOwner();
+  final _urlTestOperations = <_UrlTestOperation>{};
   DateTime? _lastCoreLogRetentionSweepAt;
+
+  bool Function() captureFrontOperationCurrent() {
+    final generation = _frontLifecycleGeneration;
+    return () => !_disposed && _frontAttached && generation == _frontLifecycleGeneration;
+  }
 
   void _setCurrentState(CoreStatus next, {bool emit = true}) {
     _statusRevision++;
     currentState = next;
+    for (final operation in _urlTestOperations.toList(growable: false)) {
+      if (!_isUrlTestCurrent(operation)) operation.retire();
+    }
     if (next is! CoreStarted) _startedBackgroundGeneration = null;
     if (emit) statusController.add(next);
   }
@@ -259,7 +289,10 @@ class MartenCoreService with InfraLogger {
     return status;
   }
 
-  Future<bool> matchesActiveConfigGeneration(String path) => core.matchesActiveConfigGeneration(path);
+  Future<bool> matchesActiveConfigGeneration(String path, {String? selectedTag, String? optionsJson}) =>
+      core.matchesActiveConfigGeneration(path, selectedTag: selectedTag, optionsJson: optionsJson);
+
+  Future<bool> releaseVpnProtection() => core.releaseVpnProtection();
 
   Stream<CoreStatus> watchPlatformServiceStatus() => core.watchServiceStatus();
 
@@ -281,6 +314,8 @@ class MartenCoreService with InfraLogger {
   bool get nativePlatformRecoveryInProgress => _nativePlatformRecoveryInProgress;
 
   void beginManualBackgroundLifecycle() {
+    _nativeRestartCompleted = false;
+    _cancelUrlTests();
     _statusRevision++;
     _startedBackgroundGeneration = null;
     _nativePlatformRecoveryInProgress = false;
@@ -288,11 +323,22 @@ class MartenCoreService with InfraLogger {
     core.beginBackgroundLifecycle();
   }
 
-  Future<int?> tryBeginFlutterRestart() => core.tryBeginFlutterRestart();
+  int? _flutterRestartToken;
+  bool _nativeRestartCompleted = false;
+  bool get nativeRestartCompleted => _nativeRestartCompleted;
+
+  Future<int?> tryBeginFlutterRestart() async {
+    final token = await core.tryBeginFlutterRestart();
+    _flutterRestartToken = token;
+    return token;
+  }
 
   Future<bool> validateFlutterRestart(int token) => core.validateFlutterRestart(token);
 
-  Future<void> endFlutterRestart(int token) => core.endFlutterRestart(token);
+  Future<void> endFlutterRestart(int token) async {
+    if (_flutterRestartToken == token) _flutterRestartToken = null;
+    await core.endFlutterRestart(token);
+  }
 
   Future<void> init() async {
     if (PlatformUtils.isAndroid) {
@@ -322,9 +368,14 @@ class MartenCoreService with InfraLogger {
 
   Future<void> resumeFront() async {
     final lifecycleGeneration = ++_frontLifecycleGeneration;
+    _uiObservations.pause();
     _frontAttached = true;
     await init();
-    if (lifecycleGeneration != _frontLifecycleGeneration || !_frontAttached || !PlatformUtils.isAndroid) {
+    if (lifecycleGeneration != _frontLifecycleGeneration || !_frontAttached) {
+      return;
+    }
+    if (!PlatformUtils.isAndroid) {
+      if (core.isInitialized()) _uiObservations.resume();
       return;
     }
     final foregroundReady = await _ensureForegroundControlReady();
@@ -333,8 +384,8 @@ class MartenCoreService with InfraLogger {
       loggy.warning("foreground core control channel was not restored after resume");
       return;
     }
-    if (core.isSingleChannel()) return;
-    await startListeningLogs("bg", core.bgClient);
+    if (!core.isSingleChannel()) await startListeningLogs("bg", core.bgClient);
+    if (lifecycleGeneration == _frontLifecycleGeneration && _frontAttached) _uiObservations.resume();
   }
 
   /// validates config by path and save it
@@ -427,9 +478,17 @@ class MartenCoreService with InfraLogger {
   }
 
   Future<Either<String, Unit>> _ensureForegroundControlReady() async {
+    final attachment = _frontLifecycleGeneration;
+    void restoreObservations() {
+      if (!_disposed && _frontAttached && attachment == _frontLifecycleGeneration) _uiObservations.resume();
+    }
+
     if (core.isInitialized()) {
       try {
-        if (await core.isActiveFg()) return right(unit);
+        if (await core.isActiveFg()) {
+          restoreObservations();
+          return right(unit);
+        }
       } catch (error) {
         loggy.debug("foreground core control healthcheck failed: $error");
       }
@@ -439,7 +498,10 @@ class MartenCoreService with InfraLogger {
     final setupError = setupResult.match<String?>((err) => err, (_) => null);
     if (setupError != null) return left(setupError);
     try {
-      if (await core.isActiveFg()) return right(unit);
+      if (await core.isActiveFg()) {
+        restoreObservations();
+        return right(unit);
+      }
     } catch (error) {
       loggy.debug("foreground core control post-setup healthcheck failed: $error");
     }
@@ -520,9 +582,12 @@ class MartenCoreService with InfraLogger {
     String name,
     bool disableMemoryLimit, {
     int? androidVpnStartEpoch,
+    bool Function()? isCurrent,
   }) {
     return TaskEither(() async {
+      if (isCurrent?.call() == false) return left(const ConnectionFailure.unexpected(coreOperationCancelledMessage));
       _setCurrentState(const CoreStatus.starting());
+      _nativeRestartCompleted = false;
       loggy.debug("starting");
       final background = await core.setupBackground(path, name, androidVpnStartEpoch: androidVpnStartEpoch);
       final backgroundGeneration = core.backgroundLifecycleGeneration;
@@ -553,7 +618,10 @@ class MartenCoreService with InfraLogger {
         }
         return right(unit);
       }
-      if (!await _waitForCoreLocalPortsRelease()) {
+      // macOS StartService binds the exact required addresses after its
+      // native cleanup barrier. A Dart TCP probe here would call socket() on
+      // the UI isolate just as the network stack is being recovered.
+      if (!Platform.isMacOS && !await _waitForCoreLocalPortsRelease()) {
         loggy.warning("force-stopping previous core before retrying local port release");
         await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();
         if (!await _waitForCoreLocalPortsRelease()) {
@@ -570,18 +638,29 @@ class MartenCoreService with InfraLogger {
         }
       }
       await _deleteClashApiCacheFile();
+      bool startSuperseded() =>
+          isCurrent?.call() == false ||
+          (Platform.isMacOS && core.backgroundLifecycleGeneration != backgroundGeneration);
+      if (startSuperseded()) return left(const ConnectionFailure.unexpected(coreOperationCancelledMessage));
+      ResponseFuture<CoreInfoResponse>? startCall;
       // final content = await File(path).readAsString();
       // loggy.debug("starting with content: $content");
       try {
-        final res = await core.bgClient.start(
+        final call = startCall = core.bgClient.start(
           StartRequest(
             configPath: path,
             configName: name,
             // configContent: content,
             disableMemoryLimit: disableMemoryLimit,
           ),
-          options: CallOptions(timeout: _coreStartTimeout),
+          options: CallOptions(
+            timeout: _coreStartTimeout,
+            metadata: Platform.isMacOS ? {'x-marten-start-generation': '$backgroundGeneration'} : null,
+          ),
         );
+        if (Platform.isMacOS) _macosStartCall = call;
+        final res = await call;
+        if (startSuperseded()) return left(const ConnectionFailure.unexpected(coreOperationCancelledMessage));
         ref.read(coreRestartSignalProvider.notifier).restart();
         final responseStatus = CoreStatus.fromCoreInfo(res);
         if (res.messageType != MessageType.ALREADY_STARTED && res.messageType != MessageType.EMPTY) {
@@ -612,6 +691,7 @@ class MartenCoreService with InfraLogger {
           _setCurrentState(responseStatus);
         }
       } on GrpcError catch (e) {
+        if (startSuperseded()) return left(const ConnectionFailure.unexpected(coreOperationCancelledMessage));
         loggy.error("failed to start bg core: $e");
         ref.read(coreRestartSignalProvider.notifier).restart();
         if (e.code == StatusCode.deadlineExceeded) {
@@ -639,9 +719,13 @@ class MartenCoreService with InfraLogger {
 
         // throw DioException(requestOptions: RequestOptions(), error: e);
         return _settleFailedStart(const ConnectionFailure.unexpected("failed to start background core"));
+      } finally {
+        if (Platform.isMacOS && identical(_macosStartCall, startCall)) _macosStartCall = null;
       }
 
-      if (!await _waitForBackgroundCoreStarted()) {
+      final started = await _waitForBackgroundCoreStarted();
+      if (startSuperseded()) return left(const ConnectionFailure.unexpected(coreOperationCancelledMessage));
+      if (!started) {
         currentState = const CoreStatus.stopped(
           alert: CoreAlert.startFailed,
           message: "background core did not reach started state",
@@ -670,7 +754,7 @@ class MartenCoreService with InfraLogger {
     // after a partially-started native Box has closed its duplicate. Do not
     // expose a retry until the authoritative platform stop has released both
     // sides of that TUN generation and the background core setup.
-    final cleanup = await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();
+    final cleanup = await stop(forcePlatformCleanup: PlatformUtils.isAndroid || Platform.isMacOS).run();
     cleanup.match((error) => loggy.warning("start failure cleanup also reported an error: $error"), (_) {});
     return left(failure);
   }
@@ -745,6 +829,7 @@ class MartenCoreService with InfraLogger {
 
   TaskEither<String, Unit> stop({bool forcePlatformCleanup = false}) {
     return TaskEither(() async {
+      _cancelUrlTests();
       // An explicit Flutter stop supersedes Android's automatic recovery. If
       // the recovery flag survives the authoritative platform stop, later
       // stopped-status replays are translated back to Starting and the idle
@@ -776,13 +861,18 @@ class MartenCoreService with InfraLogger {
 
   Future<Either<String, Unit>> _stopOnce() async {
     loggy.debug("stopping");
+    if (Platform.isMacOS) unawaited(_macosStartCall?.cancel());
     _setCurrentState(const CoreStatus.stopping());
     var errMsg = "";
     // Android's VPN service owns core shutdown and TUN teardown as one
     // transaction. A separate gRPC Stop here can overlap Mobile.stop/close
     // in that service and race while both callers close the same Box.
-    // Other platforms retain the capped graceful gRPC pre-stop.
-    if (shouldAttemptGracefulGrpcStop(isAndroid: PlatformUtils.isAndroid)) {
+    // macOS and Windows can reach the native owner independently of sockets.
+    if (shouldAttemptGracefulGrpcStop(
+      isAndroid: PlatformUtils.isAndroid,
+      isWindows: Platform.isWindows,
+      isMacOS: Platform.isMacOS,
+    )) {
       try {
         await core.bgClient.stop(Empty(), options: CallOptions(timeout: const Duration(seconds: 4)));
       } on GrpcError catch (e) {
@@ -798,7 +888,7 @@ class MartenCoreService with InfraLogger {
         loggy.error("failed to stop bg core: $e");
       }
     } else {
-      loggy.debug("Android VPN service owns authoritative core stop");
+      loggy.debug("platform owns authoritative core stop");
     }
     final platformStopped = await core.stop().timeout(
       _platformStopTimeout,
@@ -829,23 +919,87 @@ class MartenCoreService with InfraLogger {
     return left(message);
   }
 
-  TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit) {
+  TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit, {bool Function()? isCurrent}) {
     return TaskEither(() async {
       loggy.debug("restarting");
+      if (Platform.isMacOS || Platform.isWindows) {
+        // Use the ordinary start path after the native owner has stopped.
+        // On Windows this refreshes local control and clears the previous
+        // Clash cache while the session's WFP policy remains installed.
+        final cleanup = await stop(forcePlatformCleanup: true).run();
+        if (isCurrent?.call() == false) return left(coreOperationCancelledMessage);
+        if (cleanup.isLeft()) return cleanup;
+        return (await start(
+          path,
+          name,
+          disableMemoryLimit,
+          isCurrent: isCurrent,
+        ).run()).mapLeft((failure) => failure.isCancellation ? coreOperationCancelledMessage : failure.toString());
+      }
       _setCurrentState(const CoreStatus.starting());
+      _nativeRestartCompleted = false;
+      final restartToken = _flutterRestartToken;
+      Future<bool> isCurrentRestart() async =>
+          restartToken == null ||
+          restartToken <= 0 ||
+          _flutterRestartToken == restartToken && await core.validateFlutterRestart(restartToken);
+      if (restartToken != null && restartToken > 0) {
+        try {
+          if (!await core.prepareFlutterRestart(restartToken, path, name, disableMemoryLimit) ||
+              !await isCurrentRestart()) {
+            return left(coreOperationCancelledMessage);
+          }
+        } catch (error) {
+          if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
+          loggy.warning('Android restart config preparation failed (${error.runtimeType})');
+          return left('Android restart config preparation failed');
+        }
+      }
       // if (!await core.restart(path, name)) {
       try {
         final res = await core.backgroundControlClient.restart(
           StartRequest(configPath: path, configName: name, disableMemoryLimit: disableMemoryLimit),
           options: CallOptions(timeout: _coreStartTimeout),
         );
+        if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
         if (res.messageType != MessageType.EMPTY) {
           return _settleFailedRestart("${res.messageType} ${res.message}");
         }
       } on GrpcError catch (e) {
+        if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
+        if (restartToken != null && restartToken > 0 && isIncompleteCoreStopError(e)) {
+          loggy.warning('native restart stop deadline reached; transferring exact intent to Android recovery');
+          try {
+            if (await core.recoverFlutterRestart(restartToken)) {
+              if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
+              _setCurrentState(const CoreStatus.started());
+              _nativeRestartCompleted = true;
+              // The service has already selected and proved the immutable
+              // requested config. Observer reattachment is presentation work.
+              try {
+                await _establishStartedBackgroundControlSession(core.backgroundLifecycleGeneration);
+              } catch (error) {
+                loggy.warning('native restart observation attach failed (${error.runtimeType})');
+              }
+              if (!await isCurrentRestart()) {
+                _nativeRestartCompleted = false;
+                return left(coreOperationCancelledMessage);
+              }
+              ref.read(coreRestartSignalProvider.notifier).restart();
+              return right(unit);
+            }
+          } catch (error) {
+            loggy.warning('Android restart recovery did not complete (${error.runtimeType})');
+          }
+          // Native owns its terminal failure/Stop or ongoing fail-closed hold;
+          // an obsolete Flutter failure must not clear a newer native intent.
+          return left(coreOperationCancelledMessage);
+        }
         loggy.error("failed to restart bg core: $e");
         if (_isExpectedRestartTransportShutdown(e)) {
-          if (await _waitForRestartedBackgroundCore()) {
+          final restarted = await _waitForRestartedBackgroundCore();
+          if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
+          if (restarted) {
             loggy.warning("restart call was interrupted, but background core is healthy");
             ref.read(coreRestartSignalProvider.notifier).restart();
             return right(unit);
@@ -862,7 +1016,9 @@ class MartenCoreService with InfraLogger {
         return _settleFailedRestart("failed to restart background core");
       }
 
-      if (!await _waitForRestartedBackgroundCore()) {
+      final restarted = await _waitForRestartedBackgroundCore();
+      if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
+      if (!restarted) {
         return _settleFailedRestart("background core did not start after restart");
       }
       ref.read(coreRestartSignalProvider.notifier).restart();
@@ -938,6 +1094,7 @@ class MartenCoreService with InfraLogger {
       return false;
     }
     _startedBackgroundGeneration = expectedGeneration;
+    if (!_disposed && _frontAttached) _uiObservations.resume();
     loggy.debug("background control channel ready for lifecycle generation $expectedGeneration");
     return true;
   }
@@ -966,9 +1123,12 @@ class MartenCoreService with InfraLogger {
 
   Stream<OutboundGroup?> watchGroup() async* {
     loggy.debug("watching group");
-    yield* _watchBackgroundObservation<OutboundGroup?>(
-      label: "group",
-      open: (client) => client.outboundsInfo(Empty()).map((event) => event.items.isEmpty ? null : event.items.first),
+    yield* _uiObservations.observe(
+      (isCurrent) => _watchBackgroundObservation<OutboundGroup?>(
+        label: "group",
+        isAttachmentCurrent: isCurrent,
+        open: (client) => client.outboundsInfo(Empty()).map((event) => event.items.isEmpty ? null : event.items.first),
+      ),
     );
     // //emitting first event immediately
     // yield* core.bgClient.outboundsInfo(Empty()).take(1).map((event) => event.items.isEmpty ? null : event.items.first);
@@ -978,33 +1138,39 @@ class MartenCoreService with InfraLogger {
 
   Stream<List<OutboundGroup>> watchActiveGroups() async* {
     loggy.info("watching active groups");
-    yield* _watchBackgroundObservation<List<OutboundGroup>>(
-      label: "active groups",
-      open: (client) => client.mainOutboundsInfo(Empty()).map((event) => latest = event.items).startWith(latest),
+    yield* _uiObservations.observe(
+      (isCurrent) => _watchBackgroundObservation<OutboundGroupList>(
+        label: "active groups",
+        isAttachmentCurrent: isCurrent,
+        open: (client) => client.mainOutboundsInfo(Empty()),
+      ).map((event) => latest = event.items).startWith(latest),
     );
   }
 
   Stream<T> _watchBackgroundObservation<T>({
     required String label,
     required Stream<T> Function(CoreClient client) open,
+    required bool Function() isAttachmentCurrent,
   }) async* {
     if (!core.isInitialized()) {
       loggy.debug("core is not initialized, returning empty $label stream");
       return;
     }
 
-    while (!_disposed && core.isInitialized()) {
+    while (!_disposed && core.isInitialized() && isAttachmentCurrent()) {
       final observationClient = core.bgClient;
       Future<BackgroundObservationStreamErrorAction> classify(Object error) async {
         final generation = core.backgroundLifecycleGeneration;
         final revision = _statusRevision;
-        BackgroundObservationStreamErrorAction classifyCurrent() => classifyBackgroundObservationStreamError(
-          error: error,
-          observationClientRetired: !identical(observationClient, core.bgClient),
-          currentState: currentState,
-          platformStatus: _latestPlatformServiceStatus,
-          disposed: _disposed,
-        );
+        BackgroundObservationStreamErrorAction classifyCurrent() => !isAttachmentCurrent()
+            ? BackgroundObservationStreamErrorAction.finish
+            : classifyBackgroundObservationStreamError(
+                error: error,
+                observationClientRetired: !identical(observationClient, core.bgClient),
+                currentState: currentState,
+                platformStatus: _latestPlatformServiceStatus,
+                disposed: _disposed,
+              );
         var action = classifyCurrent();
         CoreStatus? confirmedPlatform;
         if (action == BackgroundObservationStreamErrorAction.propagate &&
@@ -1082,6 +1248,9 @@ class MartenCoreService with InfraLogger {
         // cancellation also cancels the underlying idle RPC.
         yield* open(observationClient).transform(
           StreamTransformer<T, T>.fromHandlers(
+            handleData: (event, sink) {
+              if (isAttachmentCurrent()) sink.add(event);
+            },
             handleError: (Object error, StackTrace stackTrace, EventSink<T> sink) {
               sourceError = error;
               sourceStackTrace = stackTrace;
@@ -1206,7 +1375,11 @@ class MartenCoreService with InfraLogger {
     });
   }
 
-  TaskEither<String, UrlTestDelaySnapshot> probeSelectedRoute(String groupTag, {required Duration timeout}) {
+  TaskEither<String, UrlTestDelaySnapshot> probeSelectedRoute(
+    String groupTag, {
+    required Duration timeout,
+    bool windowsRouteWatchdog = false,
+  }) {
     return TaskEither(() async {
       loggy.debug("probing selected route");
       if (currentState != const CoreStatus.started()) {
@@ -1218,8 +1391,14 @@ class MartenCoreService with InfraLogger {
       try {
         final result = await core.backgroundControlClient.probeSelectedRoute(
           UrlTestRequest(groupTag: groupTag),
-          options: CallOptions(timeout: timeout),
+          options: CallOptions(
+            timeout: timeout,
+            metadata: windowsRouteWatchdog ? const {'marten-windows-route-watchdog': '1'} : null,
+          ),
         );
+        if (windowsRouteWatchdog && result.tag.isNotEmpty && !result.hasUrlTestDelay() && !result.hasUrlTestTime()) {
+          return right((tag: result.tag, delay: null, testedAt: null));
+        }
         if (result.tag.isEmpty || !result.hasUrlTestDelay() || !result.hasUrlTestTime()) {
           return left("selected route probe returned an incomplete result");
         }
@@ -1231,24 +1410,53 @@ class MartenCoreService with InfraLogger {
     });
   }
 
-  TaskEither<String, Unit> urlTest(String tag) {
+  bool _isUrlTestCurrent(_UrlTestOperation operation) =>
+      !_disposed &&
+      !operation.retired &&
+      currentState is CoreStarted &&
+      operation.generation == core.backgroundLifecycleGeneration &&
+      identical(operation.client, core.backgroundControlClient);
+
+  void _cancelUrlTests() {
+    for (final operation in _urlTestOperations.toList(growable: false)) {
+      operation.retire();
+    }
+  }
+
+  TaskEither<String, Unit> urlTest(String tag, {Duration timeout = const Duration(seconds: 15)}) {
     return TaskEither(() async {
       loggy.debug("url test");
-      if (currentState != const CoreStatus.started()) {
-        await _refreshBackgroundCoreStatusSnapshot(reason: "url test");
-      }
-      if (currentState != const CoreStatus.started()) {
-        loggy.debug("skipping url test while core state is $currentState");
-        return left("core service is not running");
-      }
+      if (!core.isInitialized()) return left('core service is not running');
+      final operation = _UrlTestOperation(core.backgroundControlClient, core.backgroundLifecycleGeneration);
+      _urlTestOperations.add(operation);
       try {
-        final res = await core.bgClient.urlTest(UrlTestRequest(groupTag: tag));
+        if (currentState is! CoreStarted) await _refreshBackgroundCoreStatusSnapshot(reason: "url test");
+        if (!_isUrlTestCurrent(operation)) return left(coreOperationCancelledMessage);
+        final request = operation.client.urlTest(
+          UrlTestRequest(groupTag: tag),
+          options: CallOptions(timeout: timeout),
+        );
+        operation.cancelRequest = request.cancel;
+        final res = await request.timeout(
+          timeout,
+          onTimeout: () {
+            unawaited(request.cancel().catchError((Object _) {}));
+            throw TimeoutException('core url test deadline');
+          },
+        );
+        if (!_isUrlTestCurrent(operation)) return left(coreOperationCancelledMessage);
         if (res.code != ResponseCode.OK) return left("${res.code} ${res.message}");
 
         return right(unit);
       } catch (e) {
-        loggy.error("error in url test: $e");
+        if (!_isUrlTestCurrent(operation)) return left(coreOperationCancelledMessage);
+        if (e is TimeoutException || e is GrpcError && e.code == StatusCode.deadlineExceeded) {
+          return left('core url test timed out');
+        }
+        loggy.error("error in url test (${e.runtimeType})");
         rethrow;
+      } finally {
+        _urlTestOperations.remove(operation);
       }
     });
   }
@@ -1475,6 +1683,7 @@ class MartenCoreService with InfraLogger {
   void _applyPlatformServiceStatus(CoreStatus event) {
     final eventRevision = ++_statusRevision;
     _latestPlatformServiceStatus = event;
+    if (event is! CoreStarted) _cancelUrlTests();
     if (event case CoreStopped(alert: final alert?)) {
       loggy.info("Android service stopped with ${alert.name}; clearing user-started session intent");
       unawaited(ref.read(Preferences.startedByUser.notifier).update(false));
@@ -1822,6 +2031,8 @@ class MartenCoreService with InfraLogger {
   Future<void> closeFront() async {
     final lifecycleGeneration = ++_frontLifecycleGeneration;
     _frontAttached = false;
+    _uiObservations.pause();
+    _cancelUrlTests();
     _stopNativeRecoveryLogBridge();
     if (!core.isInitialized()) {
       return;
@@ -1855,9 +2066,12 @@ class MartenCoreService with InfraLogger {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _cancelUrlTests();
+    await _uiObservations.dispose();
     _nativePlatformRecoveryInProgress = false;
     _stopNativeRecoveryLogBridge();
     await _subscriptionRegistry.stop("");
+    await core.dispose();
     final writer = _coreLogWriter;
     _coreLogWriter = null;
     if (writer != null) {
@@ -1891,7 +2105,8 @@ UrlTestDelaySnapshot? _urlTestDelaySnapshot(String tag, OutboundInfo? selected, 
 bool isRedundantCoreStop(CoreStatus current, CoreStatus? platform) => current is CoreStopped && platform is CoreStopped;
 
 @visibleForTesting
-bool shouldAttemptGracefulGrpcStop({required bool isAndroid}) => !isAndroid;
+bool shouldAttemptGracefulGrpcStop({required bool isAndroid, bool isWindows = false, bool isMacOS = false}) =>
+    !isAndroid && !isWindows && !isMacOS;
 
 Future<bool> waitForRestartedCoreRuntime({
   required Future<CoreStatus?> Function() readStatus,
@@ -1913,6 +2128,12 @@ Future<bool> waitForRestartedCoreRuntime({
 bool startsNativePlatformRecovery(CoreStatus current, CoreStatus platform) {
   return current is CoreStarted && platform is CoreStarting;
 }
+
+@visibleForTesting
+bool isIncompleteCoreStopError(Object error) =>
+    error is GrpcError &&
+    error.code == StatusCode.unknown &&
+    error.message == 'in-flight core stop did not finish within 12s';
 
 @visibleForTesting
 bool shouldUseLightweightPlatformBootstrap({required bool isAndroid, required CoreStatus? platformStatus}) =>

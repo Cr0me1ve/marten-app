@@ -229,7 +229,7 @@
         "title": "Yönlendirme",
         "perAppProxy": {
           "title": "Uygulama bazlı proxy",
-          "hideSysApps": "Sistem uygulamalarını gizle",
+          "showAllApps": "Tüm uygulamaları göster",
           "options": {
             "import": {
               "clipboard": "Seçimi panodan içe aktar",

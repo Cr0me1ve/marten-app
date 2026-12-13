@@ -2,7 +2,6 @@ package app.marten.client.bg
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -35,7 +34,10 @@ class LegacyDnsWorkerTest {
             try {
                 assertTrue("legacy resolver did not start", started.await(1, TimeUnit.SECONDS))
                 stalled.cancelAndJoin()
-                assertTrue("native cancellation did not interrupt the resolver worker", interrupted.await(1, TimeUnit.SECONDS))
+                assertTrue(
+                    "native cancellation did not interrupt the resolver worker",
+                    interrupted.await(1, TimeUnit.SECONDS),
+                )
             } finally {
                 stalled.cancelAndJoin()
             }
@@ -48,7 +50,7 @@ class LegacyDnsWorkerTest {
     fun `uninterruptible legacy calls cannot accumulate beyond the bounded worker pool`() = runBlocking {
         val started = CountDownLatch(2)
         val release = CountDownLatch(1)
-        val completed = AtomicInteger()
+        val completed = CountDownLatch(2)
         coroutineScope {
             val first = async(start = CoroutineStart.UNDISPATCHED) { stalledLookup(started, release, completed) }
             val second = async(start = CoroutineStart.UNDISPATCHED) { stalledLookup(started, release, completed) }
@@ -56,18 +58,20 @@ class LegacyDnsWorkerTest {
                 assertTrue("both bounded resolver workers were not occupied", started.await(1, TimeUnit.SECONDS))
 
                 val rejected = runCatching { LegacyDnsWorker.lookup { "must not run" } }.exceptionOrNull()
-                assertTrue("a third blocked libc lookup must be rejected promptly", rejected is java.util.concurrent.RejectedExecutionException)
+                assertTrue(
+                    "a third blocked libc lookup must be rejected promptly",
+                    rejected is java.util.concurrent.RejectedExecutionException,
+                )
 
                 first.cancel()
                 second.cancel()
                 release.countDown()
                 first.cancelAndJoin()
                 second.cancelAndJoin()
-                val completedByDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
-                while (completed.get() != 2 && System.nanoTime() < completedByDeadline) {
-                    kotlinx.coroutines.yield()
-                }
-                assertEquals("released resolver workers should finish their late calls", 2, completed.get())
+                assertTrue(
+                    "released resolver workers should finish their late calls",
+                    completed.await(1, TimeUnit.SECONDS),
+                )
                 assertTrue(first.isCancelled)
                 assertTrue(second.isCancelled)
             } finally {
@@ -87,7 +91,7 @@ class LegacyDnsWorkerTest {
     private suspend fun stalledLookup(
         started: CountDownLatch,
         release: CountDownLatch,
-        completed: AtomicInteger,
+        completed: CountDownLatch,
     ): String = LegacyDnsWorker.lookup {
         started.countDown()
         while (true) {
@@ -98,7 +102,7 @@ class LegacyDnsWorkerTest {
                 // Model API 24–28 libc DNS that does not honor the caller's interrupt.
             }
         }
-        completed.incrementAndGet()
+        completed.countDown()
         "late"
     }
 }

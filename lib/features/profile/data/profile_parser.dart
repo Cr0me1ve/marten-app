@@ -16,8 +16,11 @@ import 'package:marten/features/profile/data/profile_refresh_diagnostics.dart';
 import 'package:marten/features/profile/data/subscription_compatibility.dart';
 import 'package:marten/features/profile/data/subscription_content_adapter.dart';
 import 'package:marten/features/profile/data/subscription_download_budget.dart';
+import 'package:marten/features/profile/data/subscription_import_provenance.dart';
+import 'package:marten/features/profile/data/subscription_route_graph.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:marten/features/profile/model/profile_failure.dart';
+import 'package:marten/features/routing/model/destination_bypass.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
 import 'package:marten/singbox/model/singbox_proxy_type.dart';
 import 'package:marten/utils/utils.dart';
@@ -107,6 +110,8 @@ class ProfileParser with InfraLogger {
     'direct-dns-address',
     'remote-dns-address',
     'exclude-package',
+    'bypass-domains',
+    'bypass-ip-cidrs',
     'tls-tricks',
   ];
   static const allowedProfileHeaders = [
@@ -268,7 +273,7 @@ class ProfileParser with InfraLogger {
     final extraHeaders = {
       'X-Device-ID': deviceIdentity.deviceId,
       'X-Client-Secret': deviceIdentity.clientSecret,
-      'X-Marten-Capabilities': 'icmp-v1',
+      'X-Marten-Capabilities': 'icmp-v1,continuity-v2',
     };
 
     final budget = SubscriptionDownloadBudget(timeout: _downloadTimeout, parent: cancelToken);
@@ -500,7 +505,14 @@ class ProfileParser with InfraLogger {
       );
       budget.check();
       final expandedContent = await File(tempFilePath).readAsString();
-      final normalizedContent = SubscriptionContentAdapter.normalize(expandedContent);
+      final normalization = SubscriptionContentAdapter.normalizeWithDiagnostics(expandedContent);
+      final normalizedContent = normalization.content;
+      if (normalization.skippedEntries > 0) {
+        loggy.info(
+          'subscription_normalize skipped_entries=${normalization.skippedEntries} '
+          'reasons=${normalization.skippedReasons}',
+        );
+      }
       if (normalizedContent != expandedContent) {
         await File(tempFilePath).writeAsString(normalizedContent, flush: true);
       }
@@ -966,10 +978,19 @@ class ProfileParser with InfraLogger {
           headers['tls-tricks'] = {'enable-fragment': true};
         }
 
-        final bypassApps = splitTunnelBypassApps(rawContent);
+        final splitTunnel = _readSplitTunnelMetadata(rawContent);
+        final bypassApps = _normalizePackageNames(splitTunnel?['bypass_apps']);
+        headers.remove('exclude-package');
         if (bypassApps.isNotEmpty) {
           headers['exclude-package'] = bypassApps;
         }
+        final bypassDestinations = DestinationBypass.fromSubscriptionMetadata(splitTunnel);
+        // This policy comes only from the current content, never stale headers
+        // or the previous subscription generation.
+        headers.remove('bypass-domains');
+        headers.remove('bypass-ip-cidrs');
+        if (bypassDestinations.domains.isNotEmpty) headers['bypass-domains'] = bypassDestinations.domains;
+        if (bypassDestinations.ipCidrs.isNotEmpty) headers['bypass-ip-cidrs'] = bypassDestinations.ipCidrs;
 
         final isAutoUpdateDisable = profile.userOverride?.isAutoUpdateDisable ?? false;
         Duration? updateInterval;
@@ -1087,22 +1108,45 @@ class ProfileParser with InfraLogger {
   }
 
   @visibleForTesting
-  static List<String> splitTunnelBypassApps(String content) {
+  static List<String> splitTunnelBypassApps(String content) =>
+      _normalizePackageNames(_readSplitTunnelMetadata(content)?['bypass_apps']);
+
+  static Map<Object?, Object?>? _readSplitTunnelMetadata(String content) {
     try {
-      final decoded = decodeJsonContent(content);
-      if (decoded is! Map) return [];
-      final splitTunnel = decoded['split_tunnel'] ?? decoded['split_tunneling'];
-      if (splitTunnel is! Map) return [];
-      return _normalizePackageNames(splitTunnel['bypass_apps']);
+      return DestinationBypass.subscriptionMetadata(decodeJsonContent(content));
     } catch (_) {
-      return [];
+      return null;
     }
   }
 
-  static String stripMartenSubscriptionMetadata(String content) {
+  static ({List<String> include, List<String> exclude}) androidAppRouting(
+    Map<Object?, Object?>? splitTunnel,
+    String? profileOverride,
+  ) {
+    Map<dynamic, dynamic> overrides = const {};
+    if (profileOverride != null) {
+      try {
+        final decoded = jsonDecode(profileOverride);
+        if (decoded is Map) overrides = decoded;
+      } on FormatException {
+        // A corrupt legacy override cannot add an application exception.
+      }
+    }
+    return (
+      include: _normalizePackageNames(overrides['include-package']),
+      exclude: _normalizePackageNames(
+        splitTunnel?.containsKey('bypass_apps') == true ? splitTunnel!['bypass_apps'] : overrides['exclude-package'],
+      ),
+    );
+  }
+
+  static String stripMartenSubscriptionMetadata(String content) => separateMartenSubscriptionMetadata(content).config;
+
+  static ({String config, Map<Object?, Object?>? splitTunnel}) separateMartenSubscriptionMetadata(String content) {
     try {
       final decoded = decodeJsonContent(content);
-      if (decoded is! Map) return content;
+      if (decoded is! Map) return (config: content, splitTunnel: null);
+      final splitTunnel = DestinationBypass.subscriptionMetadata(decoded);
       final config = _sanitizeUnsupportedOutbounds(Map<String, dynamic>.from(decoded));
 
       // Optional outbound extensions live under subscription metadata so an
@@ -1115,9 +1159,9 @@ class ProfileParser with InfraLogger {
       for (final key in const ['split_tunnel', 'split_tunneling', 'servers', 'subscription']) {
         config.remove(key);
       }
-      return jsonEncode(config);
+      return (config: jsonEncode(config), splitTunnel: splitTunnel);
     } catch (_) {
-      return content;
+      return (config: content, splitTunnel: null);
     }
   }
 
@@ -1147,17 +1191,30 @@ class ProfileParser with InfraLogger {
       final result = Map<String, dynamic>.from(parsed);
       _moveInlineOutboundOptionsToMetadata(result);
 
-      final source = decodeJsonContent(sourceContent);
+      Object? source;
+      try {
+        source = decodeJsonContent(sourceContent);
+      } on FormatException {
+        // Native URI/Clash conversion produces JSON, while its source is not
+        // JSON. Preserve source identity before canonical counters can alias it.
+      }
+      final sourceAmbiguity = source is Map ? _duplicateOutboundTags(source['outbounds']) : <String>{};
       if (source is Map) {
         for (final key in const ['split_tunnel', 'split_tunneling', 'servers', 'subscription']) {
           if (source.containsKey(key)) result[key] = source[key];
         }
+        if (source['proxies'] is List && source['outbounds'] is! List) {
+          restoreExternalImportProvenance(result, sourceContent);
+        }
+      } else {
+        restoreExternalImportProvenance(result, sourceContent);
       }
       // The native parser may have discarded a malformed known outbound.
       // Re-run metadata cleanup after restoration so app-only server rows and
       // extension options cannot keep references to entries that did not
       // survive canonical parsing.
-      return jsonEncode(_sanitizeUnsupportedOutbounds(result));
+      // The native parser may have kept one branch of an ambiguous source tag.
+      return jsonEncode(_sanitizeUnsupportedOutbounds(result, quarantinedTags: sourceAmbiguity));
     } catch (_) {
       return parsedContent;
     }
@@ -1183,13 +1240,39 @@ class ProfileParser with InfraLogger {
     }
   }
 
-  static Map<String, dynamic> _sanitizeUnsupportedOutbounds(Map<String, dynamic> config) {
+  static ImportRouteProvenance? routeProvenanceFromContent(String content, String runtimeTag) {
+    try {
+      final decoded = decodeJsonContent(content);
+      return decoded is Map ? ImportRouteProvenance.fromConfig(decoded, runtimeTag) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Set<String> _duplicateOutboundTags(dynamic rawOutbounds) {
+    final seen = <String>{};
+    final duplicate = <String>{};
+    if (rawOutbounds is List) {
+      for (final outbound in rawOutbounds) {
+        if (outbound is! Map) continue;
+        if (outbound['tag'] case final String tag when tag.isNotEmpty) {
+          if (!seen.add(tag)) duplicate.add(tag);
+        }
+      }
+    }
+    return duplicate;
+  }
+
+  static Map<String, dynamic> _sanitizeUnsupportedOutbounds(
+    Map<String, dynamic> config, {
+    Set<String> quarantinedTags = const {},
+  }) {
     config.removeWhere((key, _) => !_supportedTopLevelConfigKeys.contains(key));
     final rawOutbounds = config['outbounds'];
     if (rawOutbounds is! List) return config;
 
-    final removedTags = <String>{};
-    final seenTags = <String>{};
+    final ambiguousTags = {..._duplicateOutboundTags(rawOutbounds), ...quarantinedTags};
+    final removedTags = {...ambiguousTags};
     var outbounds = <Map<String, dynamic>>[];
     for (final rawOutbound in rawOutbounds) {
       if (rawOutbound is! Map) continue;
@@ -1197,16 +1280,30 @@ class ProfileParser with InfraLogger {
       final type = outbound['type'];
       final tag = outbound['tag'];
       final normalizedType = type is String ? type.toLowerCase() : '';
-      if (_supportedOutboundTypes.contains(normalizedType) && tag is String && tag.isNotEmpty && seenTags.add(tag)) {
+      if (_supportedOutboundTypes.contains(normalizedType) &&
+          tag is String &&
+          tag.trim().isNotEmpty &&
+          !ambiguousTags.contains(tag)) {
         outbound['type'] = normalizedType;
-        removedTags.remove(tag);
         outbounds.add(outbound);
         continue;
       }
-      if (tag is String && tag.isNotEmpty && !seenTags.contains(tag)) {
+      if (tag is String && tag.isNotEmpty) {
         removedTags.add(tag);
       }
     }
+
+    final cycles = cyclicSubscriptionRoutes({
+      for (final outbound in outbounds)
+        outbound['tag'] as String: [
+          if (outbound['detour'] case final String detour when detour.isNotEmpty) detour,
+          if ((outbound['type'] == 'selector' || outbound['type'] == 'urltest') && outbound['outbounds'] is List)
+            for (final reference in outbound['outbounds'] as List)
+              if (reference is String) reference,
+        ],
+    });
+    removedTags.addAll(cycles);
+    outbounds.removeWhere((outbound) => cycles.contains(outbound['tag']));
 
     var removedDependency = true;
     while (removedDependency) {
@@ -1359,13 +1456,32 @@ class ProfileParser with InfraLogger {
     final rawSubscription = config['subscription'];
     if (rawSubscription is! Map) return;
     final subscription = Map<String, dynamic>.from(rawSubscription);
+    final provenance = subscription['import_provenance'];
+    if (provenance is Map && provenance['routes'] is Map) {
+      subscription['import_provenance'] = {
+        ...provenance,
+        'routes': {
+          for (final entry in (provenance['routes'] as Map).entries)
+            if (retainedTags.contains(entry.key)) entry.key: entry.value,
+        },
+      };
+    }
+    config['subscription'] = subscription;
     final rawOptions = subscription[_outboundOptionsMetadataKey];
     if (rawOptions is! Map) return;
+
+    final permittedOptionTags = {...retainedTags};
+    for (final tag in retainedTags) {
+      final identity = ImportRouteProvenance.fromConfig(config, tag);
+      if (identity != null && !identity.ambiguous) permittedOptionTags.add(identity.sourceTag);
+    }
 
     final filtered = <String, dynamic>{};
     for (final entry in rawOptions.entries) {
       final tag = entry.key.toString();
-      if (retainedTags.contains(tag) && entry.value is Map) filtered[tag] = entry.value;
+      // Preserve malformed recognized extensions for the protected-plan
+      // validator. Silently deleting them would turn denial into ordinary use.
+      if (permittedOptionTags.contains(tag)) filtered[tag] = entry.value;
     }
     if (filtered.isEmpty) {
       subscription.remove(_outboundOptionsMetadataKey);
@@ -1426,7 +1542,7 @@ class ProfileParser with InfraLogger {
 
   static List<String> _normalizePackageNames(dynamic value) {
     final rawItems = switch (value) {
-      List() => value.map((e) => e.toString()),
+      List() => value.whereType<String>(),
       String() => value.split(RegExp(r'[\r\n,;]+')),
       _ => const Iterable<String>.empty(),
     };

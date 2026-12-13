@@ -77,6 +77,13 @@ String? _normalizePlatformDeviceId(String? value) {
 }
 
 Future<Map<String, String>> _readStorageValues() async {
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS) {
+    // The legacy login Keychain supports exact item queries. A broad query
+    // can fail on an unrelated item and must not trigger identity recovery.
+    final deviceId = await _storage.read(key: _deviceIdKey);
+    final clientSecret = await _storage.read(key: _clientSecretKey);
+    return {if (deviceId != null) _deviceIdKey: deviceId, if (clientSecret != null) _clientSecretKey: clientSecret};
+  }
   try {
     return await _storage.readAll();
   } on PlatformException {
@@ -97,6 +104,7 @@ Future<void> _writeStorageValue(String key, String value) async {
   try {
     await _storage.write(key: key, value: value);
   } on PlatformException {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS) rethrow;
     await _deleteAllStorageValues();
     await _storage.write(key: key, value: value);
   }

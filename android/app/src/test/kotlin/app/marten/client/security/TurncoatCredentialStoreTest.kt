@@ -49,6 +49,23 @@ class TurncoatCredentialStoreTest {
     }
 
     @Test
+    fun `oversized replacement is rejected before any credential document is written`() {
+        val target = File(TurncoatCredentialStore.directory(context), "$storageKey.v1.enc")
+        val oversized = "x".repeat(1024 * 1024 + 1)
+
+        val error = runCatching {
+            TurncoatCredentialStore.compareAndSwap(context, storageKey, expected = "", replacement = oversized)
+        }.exceptionOrNull()
+
+        assertTrue("credential payload size must be enforced", error is IllegalArgumentException)
+        assertFalse("rejected secret material must leave no partial ciphertext", target.exists())
+        assertFalse(
+            "plaintext must not be persisted in the credential directory",
+            TurncoatCredentialStore.directory(context).listFiles().orEmpty().any { it.isFile && it.readText() == oversized },
+        )
+    }
+
+    @Test
     fun `storage key must be a SHA-256 hex digest`() {
         val invalid = listOf("", "plain scope", "ABCDEF", "g".repeat(64), "a".repeat(63))
         for (key in invalid) {

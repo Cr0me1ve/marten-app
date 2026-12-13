@@ -8,6 +8,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/model/failures.dart';
 import 'package:marten/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:marten/features/connection/data/explicit_route_choice.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
@@ -472,7 +474,7 @@ class _OfflineServerList extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final t = ref.watch(translationsProvider).requireValue;
     final outbounds = ref.watch(localOutboundsByProfileProvider(profileId));
-    final pending = ref.watch(pendingProxySelectionProvider);
+    ref.watch(pendingProxySelectionProvider);
     final activeProfile = ref.watch(activeProfileProvider).valueOrNull;
     ref.watch(selectedProxyByProfileProvider);
     final retainedItems = useRef<List<LocalOutbound>>(const []);
@@ -483,17 +485,32 @@ class _OfflineServerList extends HookConsumerWidget {
     }
     final items = latestItems ?? retainedItems.value;
     final tags = useMemoized(() => items.map((item) => item.tag).toList(growable: false), [items]);
+    final pending = activeProfile == null
+        ? null
+        : ref
+              .read(pendingProxySelectionProvider.notifier)
+              .selectedForOutbounds(
+                activeProfile.id,
+                items,
+                origin: routeSelectionOrigin(activeProfile),
+                revision: activeProfile.revision,
+              );
 
     if (items.isNotEmpty) {
       final remembered = activeProfile == null
           ? null
-          : ref.read(selectedProxyByProfileProvider.notifier).rememberedTagFor(activeProfile.id, tags);
+          : ref
+                .read(selectedProxyByProfileProvider.notifier)
+                .rememberedForOutbounds(activeProfile.id, items, origin: routeSelectionOrigin(activeProfile));
       final selectedTag = resolveSelectedOutboundTag(tags, pending: pending, remembered: remembered);
-      if (activeProfile != null && selectedTag != null && remembered != selectedTag) {
+      if (activeProfile != null &&
+          selectedTag != null &&
+          remembered != selectedTag &&
+          !ambiguousSelectionTags(items).contains(selectedTag)) {
         Future.microtask(
           () => ref
               .read(selectedProxyByProfileProvider.notifier)
-              .select(activeProfile.id, selectedTag, availableTags: tags),
+              .selectForOutbounds(activeProfile.id, selectedTag, items, origin: routeSelectionOrigin(activeProfile)),
         );
       }
       if (pending != null && pending != selectedTag) {
@@ -517,11 +534,25 @@ class _OfflineServerList extends HookConsumerWidget {
             selected: item.tag == selectedTag,
             onTap: selectionEnabled
                 ? () async {
-                    ref.read(pendingProxySelectionProvider.notifier).selected = item.tag;
                     if (activeProfile != null) {
+                      if (!await ref.read(explicitRouteChoiceProvider)(activeProfile.id, item.tag)) return;
+                      ref
+                          .read(pendingProxySelectionProvider.notifier)
+                          .selectForOutbounds(
+                            activeProfile.id,
+                            item.tag,
+                            items,
+                            origin: routeSelectionOrigin(activeProfile),
+                            revision: activeProfile.revision,
+                          );
                       await ref
                           .read(selectedProxyByProfileProvider.notifier)
-                          .select(activeProfile.id, item.tag, availableTags: tags);
+                          .selectForOutbounds(
+                            activeProfile.id,
+                            item.tag,
+                            items,
+                            origin: routeSelectionOrigin(activeProfile),
+                          );
                     }
                   }
                 : null,

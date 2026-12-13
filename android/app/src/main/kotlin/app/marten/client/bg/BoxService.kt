@@ -36,6 +36,7 @@ import app.marten.client.constant.Alert
 import app.marten.client.constant.Status
 import app.marten.client.crashreporting.NativeCrashDiagnostics
 import app.marten.native_resume.NativeResumeConfigStore
+import app.marten.native_resume.NativeResumeConfigPublisher
 import app.marten.client.utils.GrpcClientProvider
 
 import go.Seq
@@ -77,6 +78,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicBoolean
@@ -167,6 +170,31 @@ class BoxService(
 
         @Volatile
         private var activeInstance: BoxService? = null
+
+        init {
+            NativeResumeConfigPublisher.captureProtectedSnapshotRevocation = {
+                val owner = activeInstance
+                if (owner == null) null else {
+                    val generation = owner.currentStartGeneration()
+                    val sessionEpoch = ServiceLifecycleOwnership.currentUserSessionEpoch()
+                    val revoke: (String) -> Unit = { fingerprint ->
+                        platformStatusHandler.post {
+                            synchronized(owner.lifecycleLock) {
+                                if (activeInstance === owner && owner.isCurrentLifecycleGeneration(generation) &&
+                                    owner.runtimeConfigOwnership.matches(generation, fingerprint)) {
+                                    if (sessionEpoch != null) {
+                                        ServiceLifecycleOwnership.runIfUserSessionEpochCurrent(sessionEpoch) {
+                                            owner.stopService()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    revoke
+                }
+            }
+        }
 
         internal suspend fun awaitStartupNetwork(userSessionEpoch: Long): Boolean {
             val owner = activeInstance ?: return false
@@ -1028,6 +1056,27 @@ class BoxService(
             )
         }
 
+        internal suspend fun beginFlutterRestart(token: Long): Boolean =
+            activeInstance?.admitFlutterRestart(token) ?: false
+
+        internal fun validateFlutterRestart(token: Long): Boolean =
+            activeInstance?.let { it.isFlutterRestartCurrent(token) || it.isRecoveredFlutterRestartCurrent(token) } ?: false
+
+        internal fun prepareFlutterRestart(
+            token: Long,
+            prepared: NativeResumeConfigStore.PreparedConfig,
+            name: String,
+            disableMemoryLimit: Boolean,
+        ): Boolean = activeInstance?.prepareFlutterRestartConfig(token, prepared, name, disableMemoryLimit) ?: false
+
+        internal suspend fun recoverFlutterRestart(token: Long): Boolean =
+            activeInstance?.recoverIncompleteFlutterRestart(token) ?: false
+
+        internal fun endFlutterRestart(token: Long) {
+            activeInstance?.releaseFlutterRestartConfig(token)
+            ServiceLifecycleOwnership.releaseFlutterRestart(token)
+        }
+
         /**
          * Returns the owner that can actually receive the stop request.
          *
@@ -1305,6 +1354,9 @@ class BoxService(
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
 
     private val status = MutableLiveData(Status.Stopped)
+
+    internal fun ensureForegroundForCommand() =
+        notification.ensureForeground(activeProfileName, status.value ?: Status.Stopped)
     private val processStatusObserver = Observer<Status> { nextStatus ->
         publishPlatformStatus(this, nextStatus)
     }
@@ -1314,6 +1366,16 @@ class BoxService(
     private var commandServer: CommandServer? = null
     private val lifecycleLock = Any()
     private val runtimeConfigOwnership = RuntimeConfigOwnership()
+    private data class FlutterRestartSession(
+        val token: Long,
+        val userSessionEpoch: Long,
+        var generation: Long,
+        var prepared: NativeResumeConfigStore.PreparedConfig? = null,
+        var recovering: Boolean = false,
+        var awaitingRecoveryResult: Boolean = false,
+        var recovered: Boolean = false,
+    )
+    private var flutterRestartSession: FlutterRestartSession? = null
     private var receiverRegistered = false
     @Volatile
     private var startGeneration = 0L
@@ -1350,6 +1412,7 @@ class BoxService(
     private var coreRecoveryJob: Job? = null
     @Volatile
     private var coreRecoveryAdmissionRetryJob: Job? = null
+    private var coreRecoveryAdmissionRetryNetworkGeneration: Long? = null
     @Volatile
     private var routeWatchdogJob: Job? = null
     @Volatile
@@ -1417,6 +1480,11 @@ class BoxService(
     @Volatile
     private var networkGeneration = 0L
     @Volatile
+    private var synchronizedNetworkGeneration = -1L
+    @Volatile
+    private var networkTransitionRevision = 0L
+    private val networkTransitionMutex = Mutex()
+    @Volatile
     private var observedUnderlyingNetwork: android.net.Network? = null
     @Volatile
     private var underlyingNetworkInitialized = false
@@ -1474,7 +1542,10 @@ class BoxService(
         }
         Mobile.onUnexpectedDeath = {
             val generation = currentStartGeneration()
-            if (shouldContinueStart(generation)) invalidateVpnDataPlaneProof("core process death")
+            if (shouldContinueStart(generation)) {
+                retireNetworkTransition()
+                invalidateVpnDataPlaneProof("core process death")
+            }
             serviceScope.launch {
                 if (!shouldContinueStart(generation)) return@launch
                 status.postValue(Status.Starting)
@@ -1794,6 +1865,128 @@ class BoxService(
 
     private fun currentRuntimeUsesTurncoat(): Boolean =
         runtimeConfigOwnership.usesTurncoat(currentStartGeneration()) ?: false
+
+    private fun isFlutterRestartCurrent(token: Long): Boolean = synchronized(lifecycleLock) {
+        val restart = flutterRestartSession ?: return@synchronized false
+        restart.token == token && restart.generation == startGeneration &&
+            ServiceLifecycleOwnership.isCurrent(serviceOwnerToken) &&
+            ServiceLifecycleOwnership.isUserSessionEpochCurrent(restart.userSessionEpoch) &&
+            ServiceLifecycleOwnership.isFlutterRestartLeaseCurrent(token) &&
+            Settings.startedByUser && status.value in setOf(Status.Starting, Status.Started)
+    }
+
+    private fun isRecoveredFlutterRestartCurrent(token: Long): Boolean = synchronized(lifecycleLock) {
+        val restart = flutterRestartSession ?: return@synchronized false
+        restart.recovered && restart.token == token && restart.generation == startGeneration &&
+            ServiceLifecycleOwnership.isCurrent(serviceOwnerToken) &&
+            ServiceLifecycleOwnership.isUserSessionEpochCurrent(restart.userSessionEpoch) &&
+            Settings.startedByUser && status.value == Status.Started &&
+            hasReusableVpnDataPlaneProof(restart.generation) &&
+            runtimeConfigOwnership.matches(restart.generation, restart.prepared?.fingerprint)
+    }
+
+    private suspend fun admitFlutterRestart(token: Long): Boolean = withContext(Dispatchers.Main) {
+        synchronized(lifecycleLock) {
+            if (status.value != Status.Started || !Settings.startedByUser) return@synchronized false
+            val epoch = ServiceLifecycleOwnership.currentUserSessionEpoch() ?: return@synchronized false
+            ServiceLifecycleOwnership.runIfFlutterRestartCurrent(serviceOwnerToken, token) {
+                flutterRestartSession?.prepared?.let(NativeResumeConfigStore::discardPreparedConfig)
+                flutterRestartSession = FlutterRestartSession(token, epoch, startGeneration)
+                stopRouteWatchdog()
+                networkRecoveryJob?.cancel()
+                networkRecoveryJob = null
+                LocalProbeAdmission.blockAndCancel()
+                NativeCrashDiagnostics.setNetworkAdmissionAllowed(false)
+                retireNetworkTransition()
+                invalidateVpnDataPlaneProof("Flutter restart admitted", updateNativeReporting = false)
+                status.value = Status.Starting
+                notification.show(activeProfileName, R.string.status_starting)
+            }
+        }
+    }
+
+    private fun prepareFlutterRestartConfig(
+        token: Long,
+        prepared: NativeResumeConfigStore.PreparedConfig,
+        name: String,
+        disableMemoryLimit: Boolean,
+    ): Boolean = synchronized(lifecycleLock) {
+        if (!isFlutterRestartCurrent(token)) return@synchronized false
+        val restart = checkNotNull(flutterRestartSession)
+        if (restart.prepared != null) return@synchronized false
+        ServiceLifecycleOwnership.runIfFlutterRestartCurrent(serviceOwnerToken, token) {
+            val stored = NativeResumeConfigStore.publishPreparedConfig(service, prepared)
+            val generation = nextStartGeneration()
+            check(runtimeConfigOwnership.admit(generation, stored.fingerprint, stored.usesTurncoat))
+            restart.generation = generation
+            restart.prepared = prepared
+            Settings.activeConfigPath = stored.encryptedPath
+            Settings.activeConfigFingerprint = stored.fingerprint
+            Settings.activeConfigUsesTurncoat = stored.usesTurncoat
+            Settings.activeProfileName = name
+            Settings.disableMemoryLimit = disableMemoryLimit
+            activeProfileName = name
+            // The old monitor belongs to the preceding generation. Keep the
+            // existing bounded startup supervision for the admitted restart.
+            stopCoreRuntimeMonitor()
+            startCoreRuntimeMonitor()
+        }
+    }
+
+    private suspend fun recoverIncompleteFlutterRestart(token: Long): Boolean {
+        val restart = synchronized(lifecycleLock) {
+            if (!isFlutterRestartCurrent(token)) return@synchronized null
+            val pending = checkNotNull(flutterRestartSession)
+            if (pending.prepared == null || pending.recovering) return@synchronized null
+            val transferred = ServiceLifecycleOwnership.transferFlutterRestartToNativeRecovery(
+                serviceOwnerToken,
+                token,
+            ) {
+                pending.recovering = true
+                pending.awaitingRecoveryResult = true
+            }
+            if (!transferred) return@synchronized null
+            if (!launchCoreRecovery("Flutter restart stop deadline", pending.generation, nativeLeaseHeld = true)) {
+                pending.recovering = false
+                pending.awaitingRecoveryResult = false
+                ServiceLifecycleOwnership.releaseNativeRecovery(serviceOwnerToken)
+                return@synchronized null
+            }
+            pending
+        } ?: return false
+        try {
+            val job = synchronized(lifecycleLock) { coreRecoveryJob }
+            job?.join()
+            return synchronized(lifecycleLock) {
+                val verified = flutterRestartSession === restart &&
+                    ServiceLifecycleOwnership.isCurrent(serviceOwnerToken) &&
+                    ServiceLifecycleOwnership.isUserSessionEpochCurrent(restart.userSessionEpoch) &&
+                    Settings.startedByUser && restart.generation == startGeneration &&
+                    status.value == Status.Started && hasReusableVpnDataPlaneProof(restart.generation) &&
+                    runtimeConfigOwnership.matches(restart.generation, restart.prepared?.fingerprint)
+                restart.recovered = verified
+                verified
+            }
+        } finally {
+            synchronized(lifecycleLock) {
+                if (flutterRestartSession === restart) {
+                    restart.awaitingRecoveryResult = false
+                    if (coreRecoveryJob?.isActive != true) {
+                        restart.recovering = false
+                        if (!restart.recovered) releaseFlutterRestartConfig(token)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun releaseFlutterRestartConfig(token: Long) = synchronized(lifecycleLock) {
+        val restart = flutterRestartSession
+        if (restart?.token == token && !restart.recovering) {
+            flutterRestartSession = null
+            restart.prepared?.let(NativeResumeConfigStore::discardPreparedConfig)
+        }
+    }
 
     private fun isCurrentLifecycleGeneration(generation: Long): Boolean =
         generation == currentStartGeneration()
@@ -3941,6 +4134,9 @@ class BoxService(
             proof.takeIf {
                 it.startGeneration == generation &&
                     it.networkGeneration == networkGeneration &&
+                    synchronizedNetworkGeneration == networkGeneration &&
+                    DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) == networkGeneration &&
+                    it.transitionRevision == networkTransitionRevision &&
                     it.tunGeneration == tunGeneration &&
                     it.vpnNetworkHandle == currentVpnNetworkHandle
             }
@@ -3952,6 +4148,7 @@ class BoxService(
         proofNetworkGeneration: Long,
         proofTunGeneration: Long,
         proofVpnNetworkHandle: Long,
+        proofTransitionRevision: Long,
     ): Boolean {
         // Keep the exact Android VPN Network revalidation, but do not hold the
         // proof lock while ConnectivityManager performs its Binder-backed
@@ -3962,6 +4159,9 @@ class BoxService(
             if (
                 proofStartGeneration != startGeneration ||
                 proofNetworkGeneration != networkGeneration ||
+                synchronizedNetworkGeneration != proofNetworkGeneration ||
+                DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) != proofNetworkGeneration ||
+                proofTransitionRevision != networkTransitionRevision ||
                 proofTunGeneration != tunGeneration ||
                 proofVpnNetworkHandle != currentVpnNetworkHandle
             ) {
@@ -3972,6 +4172,7 @@ class BoxService(
                 networkGeneration = proofNetworkGeneration,
                 tunGeneration = proofTunGeneration,
                 vpnNetworkHandle = proofVpnNetworkHandle,
+                transitionRevision = proofTransitionRevision,
                 completedAtElapsedRealtimeMs = SystemClock.elapsedRealtime(),
             )
             // The first normal watchdog pass seeds this baseline outside the
@@ -3982,7 +4183,12 @@ class BoxService(
         }
     }
 
-    private fun invalidateVpnDataPlaneProof(reason: String) {
+    private fun retireNetworkTransition(): Long = synchronized(vpnDataPlaneProofLock) {
+        synchronizedNetworkGeneration = -1L
+        ++networkTransitionRevision
+    }
+
+    private fun invalidateVpnDataPlaneProof(reason: String, updateNativeReporting: Boolean = true) {
         if (Settings.serviceMode == ServiceMode.VPN) {
             Settings.strictVpnRouteVerified = false
         }
@@ -3993,7 +4199,7 @@ class BoxService(
             hadProof
         }
         if (invalidated) {
-            Mobile.updateCrashReporting()
+            if (updateNativeReporting) Mobile.updateCrashReporting()
             Log.i(TAG, "invalidating VPN data-plane proof: $reason")
         }
     }
@@ -4004,6 +4210,10 @@ class BoxService(
         recoverOnProofChange: Boolean = true,
         onProofChanged: () -> Unit = {},
     ): Boolean {
+        val unpreparedRestart = synchronized(lifecycleLock) {
+            flutterRestartSession?.let { it.generation == generation && it.prepared == null } == true
+        }
+        if (unpreparedRestart) return false
         if (!shouldContinueStart(generation)) {
             Log.i(TAG, "discarding stale core-start signal generation=$generation")
             return false
@@ -4169,6 +4379,7 @@ class BoxService(
         val retryJob = synchronized(lifecycleLock) {
             val active = coreRecoveryAdmissionRetryJob
             coreRecoveryAdmissionRetryJob = null
+            coreRecoveryAdmissionRetryNetworkGeneration = null
             active
         }
         retryJob?.cancel()
@@ -4213,6 +4424,7 @@ class BoxService(
     private fun resetUnderlyingNetworkGeneration() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = null
+        retireNetworkTransition()
         invalidateVpnDataPlaneProof("underlying network monitor reset")
         networkGeneration = 0L
         observedUnderlyingNetwork = null
@@ -4225,6 +4437,7 @@ class BoxService(
             return
         }
         val previous = observedUnderlyingNetwork
+        val generation = DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken, network) ?: return
         observedUnderlyingNetwork = network
         updateCoreRecoveryOnlineWindow(network)
 
@@ -4239,12 +4452,13 @@ class BoxService(
 
         if (!underlyingNetworkInitialized) {
             underlyingNetworkInitialized = true
-            Log.i(TAG, "underlying network generation=0 initialized available=${network != null}")
+            updateNetworkGeneration(generation)
+            Log.i(TAG, "underlying network generation=$generation initialized available=${network != null}")
             return
         }
-        if (previous == network) return
+        if (previous == network && generation == networkGeneration) return
 
-        val generation = ++networkGeneration
+        updateNetworkGeneration(generation)
         invalidateVpnDataPlaneProof("underlying network generation=$generation")
         Log.w(TAG, "underlying network changed generation=$generation available=${network != null}")
         val wasConnected = status.value == Status.Started
@@ -4258,7 +4472,7 @@ class BoxService(
             // onAvailable already identifies a usable non-VPN Network. When
             // connectivity returns from a complete outage, begin the single
             // owner-scoped recovery immediately instead of adding a timer.
-            settleDelayMs = if (previous == null && network != null) 0L else ROUTE_WAKE_CHECK_DELAY_MS,
+            settleDelayMs = 0L,
             replaceActive = true,
         )
     }
@@ -4273,6 +4487,17 @@ class BoxService(
             } else {
                 coreRecoveryOnlineStartedAtElapsed
             }
+        }
+    }
+
+    private fun updateNetworkGeneration(generation: Long) = synchronized(lifecycleLock) {
+        networkGeneration = generation
+        val pendingEpoch = coreRecoveryAdmissionRetryNetworkGeneration
+        if (pendingEpoch != null && pendingEpoch != generation) {
+            val stale = coreRecoveryAdmissionRetryJob
+            coreRecoveryAdmissionRetryJob = null
+            coreRecoveryAdmissionRetryNetworkGeneration = null
+            stale?.cancel()
         }
     }
 
@@ -4337,6 +4562,7 @@ class BoxService(
         val routeClient = GrpcClientProvider.coreClient(ROUTE_WATCHDOG_GRPC_TIMEOUT_MS)
         var routeAttempt = 0
         var forcedTurncoatRetirementAttempted = false
+        val deadline = SystemClock.elapsedRealtime() + coreRecoveryOnlineTimeoutMs()
 
         while (currentCoroutineContext().isActive) {
             if (generation != networkGeneration || !shouldWatchCore()) {
@@ -4362,41 +4588,52 @@ class BoxService(
                 Log.i(TAG, "network route recovery handed to active core recovery ($reason)")
                 return
             }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                requestCoreRecovery("network readiness deadline expired", expectedNetworkGeneration = generation)
+                return
+            }
 
             val coreState = readCoreStateSnapshot(healthClient)
             if (!isCoreRuntimeHealthy(coreState)) {
                 Log.w(TAG, "local core became unhealthy during network route recovery: state=$coreState")
-                requestCoreRecovery("network route recovery found an unhealthy core: state=$coreState")
+                currentCoroutineContext().ensureActive()
+                requestCoreRecovery("network route recovery found an unhealthy core: state=$coreState",
+                    expectedNetworkGeneration = generation)
                 return
             }
 
             val forceTurncoatCarrier = forceTurncoatCarrierRetirement && !forcedTurncoatRetirementAttempted
-            if (forceTurncoatCarrier) {
-                // Consume the stronger reset before crossing the native boundary:
-                // a partial failure must not repeatedly retire a freshly rebuilding
-                // carrier on every retry.
-                forcedTurncoatRetirementAttempted = true
-            }
             val networkObservationRevision = DefaultNetworkMonitor.observationRevision(serviceOwnerToken)
             val resetResult = runCatching {
                 // Network reset is bound to the current native Box snapshot,
                 // but is deliberately not a lifecycle-exclusive operation.
                 // Stop/Close must remain able to detach that Box and break a
                 // transport reset that has stopped making progress.
-                if (forceTurncoatCarrier) {
-                    Mobile.resetNetworkForRouteRecovery()
-                } else {
-                    Mobile.resetNetwork()
-                }
+                synchronizeNetworkTransition(generation, forceTurncoatCarrier)
             }
+            resetResult.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            currentCoroutineContext().ensureActive()
+            if (generation != networkGeneration ||
+                DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) != generation || !shouldWatchCore()
+            ) return
             if (resetResult.isFailure) {
                 val resetKind = if (forceTurncoatCarrier) "forced TURNcoat carrier reset" else "network reset"
                 Log.w(TAG, "native $resetKind failed ($reason); rebuilding core and TUN", resetResult.exceptionOrNull())
-                requestCoreRecovery("native $resetKind failed during $reason")
+                requestCoreRecovery("native $resetKind failed during $reason", expectedNetworkGeneration = generation)
                 return
             }
+            if (resetResult.getOrNull() != true) {
+                if (generation != networkGeneration || !shouldWatchCore()) return
+                if (networkObservationRevision != null) {
+                    DefaultNetworkMonitor.awaitObservationAfter(
+                        serviceOwnerToken, networkObservationRevision, NETWORK_ROUTE_RECOVERY_RETRY_MS,
+                    )
+                } else delay(NETWORK_ROUTE_RECOVERY_RETRY_MS)
+                continue
+            }
+            if (forceTurncoatCarrier) forcedTurncoatRetirementAttempted = true
             val resetKind = if (forceTurncoatCarrier) "forced TURNcoat carrier reset" else "network reset"
-            Log.i(TAG, "native $resetKind completed ($reason); awaiting fresh VPN data-plane proof")
+            Log.i(TAG, "native network transition joined ($reason); awaiting fresh VPN data-plane proof")
 
             if (!beginRouteWatchdogCheck()) {
                 Log.i(TAG, "network route recovery deferred to the active route check ($reason)")
@@ -4475,10 +4712,64 @@ class BoxService(
                 Log.w(TAG, "VPN data plane remained unavailable after network reset; rebuilding core and TUN")
                 requestCoreRecovery(
                     "network route recovery could not restore the VPN data plane: ${result.summary}",
+                    expectedNetworkGeneration = generation,
                 )
                 return
             }
             delay(NETWORK_ROUTE_RECOVERY_RETRY_MS)
+        }
+    }
+
+    /** Joins the native callback's transition; it never repeats a completed reset. */
+    private suspend fun synchronizeNetworkTransition(
+        generation: Long,
+        forceRouteRecovery: Boolean = false,
+    ): Boolean {
+        val start = currentStartGeneration()
+        return networkTransitionMutex.withLock {
+            fun current(): Boolean = generation > 0L &&
+                generation == networkGeneration && shouldWatchCore(start) &&
+                DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken, observedUnderlyingNetwork) == generation &&
+                ServiceLifecycleOwnership.isCurrent(serviceOwnerToken)
+            if (!current()) return@withLock false
+            if (!forceRouteRecovery && synchronizedNetworkGeneration == generation) return@withLock true
+            if (!DefaultNetworkMonitor.awaitInterfaceUpdate(serviceOwnerToken, generation)) return@withLock false
+            currentCoroutineContext().ensureActive()
+            if (!current()) return@withLock false
+
+            val revision = retireNetworkTransition()
+            invalidateVpnDataPlaneProof("synchronizing native network transition")
+            val startedAt = SystemClock.elapsedRealtime()
+            val category = if (forceRouteRecovery) "route_recovery" else "physical_change"
+            ConnectionDiagnostics.record(service, component = "network", event = "transition", outcome = "started",
+                generation = start, networkGeneration = generation, category = category)
+            var outcome = "failed"
+            try {
+                val completed = Mobile.synchronizeNetwork(generation, forceRouteRecovery, isCurrent = ::current)
+                currentCoroutineContext().ensureActive()
+                if (!completed || !current()) {
+                    outcome = "stale"
+                    return@withLock false
+                }
+                val admitted = synchronized(vpnDataPlaneProofLock) {
+                    if (networkTransitionRevision != revision) return@synchronized false
+                    synchronizedNetworkGeneration = generation
+                    true
+                }
+                if (!admitted) {
+                    outcome = "stale"
+                    return@withLock false
+                }
+                outcome = "completed"
+                true
+            } catch (error: CancellationException) {
+                outcome = "cancelled"
+                throw error
+            } finally {
+                ConnectionDiagnostics.record(service, component = "network", event = "transition", outcome = outcome,
+                    generation = start, networkGeneration = generation, category = category,
+                    durationMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L))
+            }
         }
     }
 
@@ -4811,8 +5102,19 @@ class BoxService(
         if (Settings.serviceMode != ServiceMode.VPN) {
             return RouteHealth(true, "proxy service mode does not use Android TUN", lastSelectedOutboundType)
         }
+        val transitionReady = try {
+            synchronizeNetworkTransition(networkGeneration)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            return RouteHealth(false, "native network transition failed", lastSelectedOutboundType,
+                requiresCoreRecovery = true)
+        }
+        if (!transitionReady) return RouteHealth(false, "waiting for physical interface publication",
+            lastSelectedOutboundType, networkReadinessPending = true)
         val proofStartGeneration = currentStartGeneration()
         val proofNetworkGeneration = networkGeneration
+        val proofTransitionRevision = networkTransitionRevision
         val proofTunGeneration = tunGeneration
         val diagnosticId = ConnectionDiagnostics.nextAttemptId()
         val diagnosticStartedAt = SystemClock.elapsedRealtime()
@@ -4860,6 +5162,7 @@ class BoxService(
         if (
             proofStartGeneration != currentStartGeneration() ||
             proofNetworkGeneration != networkGeneration ||
+            proofTransitionRevision != networkTransitionRevision ||
             proofTunGeneration != tunGeneration ||
             !shouldWatchCore(proofStartGeneration)
         ) {
@@ -4922,6 +5225,7 @@ class BoxService(
                 proofNetworkGeneration,
                 proofTunGeneration,
                 proofVpnNetworkHandle,
+                proofTransitionRevision,
             )
         ) {
             recordProbeDiagnostic(
@@ -5007,6 +5311,7 @@ class BoxService(
         val networkGeneration: Long,
         val tunGeneration: Long,
         val vpnNetworkHandle: Long,
+        val transitionRevision: Long,
         val completedAtElapsedRealtimeMs: Long,
     )
 
@@ -5351,6 +5656,8 @@ class BoxService(
     private suspend fun closeMobileCoreAndAwaitTunQuiescence(
         reason: String,
         serviceStopping: Boolean = false,
+        trace: RecoveryTrace? = null,
+        traceAttempt: Long = 0L,
     ): CoreCleanupResult {
         fun retainVpnForActiveSession(): Boolean =
             service is VPNService &&
@@ -5365,7 +5672,9 @@ class BoxService(
                 (hasRetainedVpnDescriptor() || isOwnVpnActive(service)) &&
                 !vpnOwnershipRevoked &&
                 !isExternalVpnActive("fail-closed barrier requirement: $reason")
-        val failClosedVpnInstalled = ensurePhysicalFailClosedVpn(reason)
+        val failClosedVpnInstalled = recoveryStep(trace, RecoveryTrace.Stage.BLOCKER, traceAttempt) {
+            ensurePhysicalFailClosedVpn(reason)
+        }
         if (failClosedBarrierRequired && !failClosedVpnInstalled) {
             Log.e(
                 TAG,
@@ -5377,7 +5686,10 @@ class BoxService(
                 tunQuiescent = false,
             )
         }
-        val closeCompleted = MobileCoreCloser.closeBlocking(reason)
+        val closeCompleted = recoveryStep(trace, RecoveryTrace.Stage.CORE_CLOSE, traceAttempt) {
+            retireNetworkTransition()
+            MobileCoreCloser.closeBlocking(reason)
+        }
         if (!closeCompleted) {
             Log.w(TAG, "Mobile.close did not fully finish during $reason")
         }
@@ -5387,21 +5699,23 @@ class BoxService(
         // packet sink above; Builder.establish() atomically replaces that sink
         // only after the next data-plane TUN is ready.
         val terminalStopEpoch = ServiceLifecycleOwnership.currentTerminalStopEpoch()
-        val retirementOutcome = when {
-            retainVpnForActiveSession() -> PlatformVpnRetirementOutcome.RETAINED
-            service !is VPNService -> PlatformVpnRetirementOutcome.RELEASED
-            vpnOwnershipRevoked || isExternalVpnActive("platform VPN release") ->
-                PlatformVpnRetirementOutcome.RELEASED
-            else -> {
-                val releaseDeadlineElapsedRealtimeMs =
-                    SystemClock.elapsedRealtime() + TUN_RELEASE_TIMEOUT_MS
-                service.retirePlatformVpnSessionAfterCoreStop(
-                    releaseDeadlineElapsedRealtimeMs,
-                    terminalStopEpoch = terminalStopEpoch,
-                    retainForActiveSession = ::retainVpnForActiveSession,
-                ) {
-                    !vpnOwnershipRevoked &&
-                        !isExternalVpnActive("platform VPN release final gate")
+        val retirementOutcome = recoveryStep(trace, RecoveryTrace.Stage.VPN_RELEASE, traceAttempt) {
+            when {
+                retainVpnForActiveSession() -> PlatformVpnRetirementOutcome.RETAINED
+                service !is VPNService -> PlatformVpnRetirementOutcome.RELEASED
+                vpnOwnershipRevoked || isExternalVpnActive("platform VPN release") ->
+                    PlatformVpnRetirementOutcome.RELEASED
+                else -> {
+                    val releaseDeadlineElapsedRealtimeMs =
+                        SystemClock.elapsedRealtime() + TUN_RELEASE_TIMEOUT_MS
+                    service.retirePlatformVpnSessionAfterCoreStop(
+                        releaseDeadlineElapsedRealtimeMs,
+                        terminalStopEpoch = terminalStopEpoch,
+                        retainForActiveSession = ::retainVpnForActiveSession,
+                    ) {
+                        !vpnOwnershipRevoked &&
+                            !isExternalVpnActive("platform VPN release final gate")
+                    }
                 }
             }
         }
@@ -5415,15 +5729,17 @@ class BoxService(
         if (!platformVpnRetired) {
             Log.w(TAG, "Android fail-closed VPN barrier did not complete during $reason")
         }
-        val tunQuiescent = if (platformVpnRetained) {
-            failClosedVpnInstalled && isFailClosedTunBarrierActive()
-        } else {
-            closeTunFileDescriptor()
-            awaitTunRuntimeQuiescence(
-                reason,
-                serviceStopping,
-                SystemClock.elapsedRealtime() + TUN_RELEASE_TIMEOUT_MS,
-            )
+        val tunQuiescent = recoveryStep(trace, RecoveryTrace.Stage.TUN_WAIT, traceAttempt) {
+            if (platformVpnRetained) {
+                failClosedVpnInstalled && isFailClosedTunBarrierActive()
+            } else {
+                closeTunFileDescriptor()
+                awaitTunRuntimeQuiescence(
+                    reason,
+                    serviceStopping,
+                    SystemClock.elapsedRealtime() + TUN_RELEASE_TIMEOUT_MS,
+                )
+            }
         }
         return CoreCleanupResult(closeCompleted, platformVpnRetired, tunQuiescent)
     }
@@ -6137,6 +6453,7 @@ class BoxService(
     private fun launchCoreRecovery(
         reason: String,
         generation: Long = currentStartGeneration(),
+        nativeLeaseHeld: Boolean = false,
     ): Boolean {
         val now = System.currentTimeMillis()
         return synchronized(lifecycleLock) {
@@ -6152,13 +6469,23 @@ class BoxService(
             if (coreRecoveryJob?.isActive == true) {
                 return@synchronized true
             }
-            if (now - lastCoreRecoveryAttemptAt < CORE_RECOVERY_BACKOFF_MS) {
+            if (!nativeLeaseHeld && now - lastCoreRecoveryAttemptAt < CORE_RECOVERY_BACKOFF_MS) {
                 return@synchronized false
             }
-            if (!ServiceLifecycleOwnership.tryAcquireNativeRecovery(serviceOwnerToken)) {
+            val ownsRecovery = if (nativeLeaseHeld) {
+                ServiceLifecycleOwnership.ownsNativeRecovery(serviceOwnerToken)
+            } else {
+                ServiceLifecycleOwnership.tryAcquireNativeRecovery(serviceOwnerToken)
+            }
+            if (!ownsRecovery) {
                 Log.i(TAG, "deferring native recovery while another lifecycle owner is active")
                 return@synchronized false
             }
+
+            val pendingRestart = flutterRestartSession?.takeIf {
+                it.generation == generation && it.prepared != null
+            }
+            pendingRestart?.recovering = true
 
             lateinit var launched: Job
             launched = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -6182,6 +6509,10 @@ class BoxService(
                         coreRecoveryInProgress = false
                         coreRecoveryTransitionGeneration = null
                         coreRecoveryOnlineStartedAtElapsed = 0L
+                        if (pendingRestart != null && !pendingRestart.awaitingRecoveryResult) {
+                            pendingRestart.recovering = false
+                            releaseFlutterRestartConfig(pendingRestart.token)
+                        }
                     }
                 }
                 ServiceLifecycleOwnership.releaseNativeRecovery(serviceOwnerToken)
@@ -6198,12 +6529,19 @@ class BoxService(
     private fun requestCoreRecovery(
         reason: String,
         generation: Long = currentStartGeneration(),
+        expectedNetworkGeneration: Long? = null,
     ): Boolean {
-        if (launchCoreRecovery(reason, generation)) return true
+        fun currentNetwork(): Boolean = expectedNetworkGeneration == null ||
+            (networkGeneration == expectedNetworkGeneration &&
+                DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) == expectedNetworkGeneration)
+        fun tryLaunch(): Boolean = synchronized(lifecycleLock) {
+            currentNetwork() && launchCoreRecovery(reason, generation)
+        }
+        if (tryLaunch()) return true
 
         return synchronized(lifecycleLock) {
             if (
-                !shouldContinueCoreLifecycleOperation(
+                !currentNetwork() || !shouldContinueCoreLifecycleOperation(
                     operationGeneration = generation,
                     currentGeneration = startGeneration,
                     userSessionActive = Settings.startedByUser,
@@ -6212,13 +6550,20 @@ class BoxService(
                 return@synchronized false
             }
             if (coreRecoveryAdmissionRetryJob?.isActive == true) {
-                return@synchronized true
+                val pendingEpoch = coreRecoveryAdmissionRetryNetworkGeneration
+                if (pendingEpoch == null || pendingEpoch == expectedNetworkGeneration) {
+                    return@synchronized true
+                }
+                val stale = coreRecoveryAdmissionRetryJob
+                coreRecoveryAdmissionRetryJob = null
+                coreRecoveryAdmissionRetryNetworkGeneration = null
+                stale?.cancel()
             }
 
             lateinit var scheduled: Job
             scheduled = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 var rejectedAttempts = 0
-                while (currentCoroutineContext().isActive && shouldWatchCore(generation)) {
+                while (currentCoroutineContext().isActive && shouldWatchCore(generation) && currentNetwork()) {
                     val retryDelayMs = coreRecoveryAdmissionRetryDelayMs(
                         rejectedAttempts = rejectedAttempts,
                         deviceInteractive = Application.powerManager.isInteractive,
@@ -6231,7 +6576,7 @@ class BoxService(
                     ) {
                         return@launch
                     }
-                    if (launchCoreRecovery(reason, generation)) {
+                    if (tryLaunch()) {
                         Log.w(
                             TAG,
                             "core recovery admitted after ${rejectedAttempts + 1} deferred attempt(s): $reason",
@@ -6252,10 +6597,12 @@ class BoxService(
                 }
             }
             coreRecoveryAdmissionRetryJob = scheduled
+            coreRecoveryAdmissionRetryNetworkGeneration = expectedNetworkGeneration
             scheduled.invokeOnCompletion {
                 synchronized(lifecycleLock) {
                     if (coreRecoveryAdmissionRetryJob === scheduled) {
                         coreRecoveryAdmissionRetryJob = null
+                        coreRecoveryAdmissionRetryNetworkGeneration = null
                     }
                 }
                 if (shouldWatchCore(generation)) {
@@ -6285,6 +6632,9 @@ class BoxService(
             category = recoveryReasonCategory,
         )
 
+        val trace = RecoveryDiagnostics.trace(service, generation)
+        val recoveryStep = trace.begin(RecoveryTrace.Stage.RECOVERY)
+        var traceOutcome = RecoveryTrace.Outcome.FAILED
         try {
             var failedAttempts = 0
 
@@ -6292,7 +6642,7 @@ class BoxService(
                 if (underlyingNetworkInitialized && observedUnderlyingNetwork == null) {
                     Log.i(TAG, "core recovery parked until an underlying-network callback")
                     try {
-                        DefaultNetworkMonitor.require()
+                        trace.span(RecoveryTrace.Stage.NETWORK_WAIT) { DefaultNetworkMonitor.require() }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (_: Throwable) {
@@ -6361,9 +6711,12 @@ class BoxService(
                     if (!shouldWatchCore(generation)) {
                         false
                     } else {
-                        DefaultNetworkMonitor.clearListener(serviceOwnerToken)
+                        trace.span(RecoveryTrace.Stage.MONITOR_DETACH, attempt.toLong()) {
+                            DefaultNetworkMonitor.clearListener(serviceOwnerToken)
+                        }
                         val initialCleanupResult = closeMobileCoreAndAwaitTunQuiescence(
                             "core watchdog recovery attempt $attempt",
+                            trace = trace, traceAttempt = attempt.toLong(),
                         )
                         val cleanupResult = if (
                             requiresCoreCleanupEscalation(
@@ -6371,11 +6724,13 @@ class BoxService(
                                 initialCleanupResult.tunQuiescent,
                             )
                         ) {
-                            awaitRecoverableCoreCleanup(
-                                reason = "preparing core watchdog recovery attempt $attempt",
-                                generation = generation,
-                                initialResult = initialCleanupResult,
-                            )
+                            trace.span(RecoveryTrace.Stage.CLEANUP_WAIT, attempt.toLong()) {
+                                awaitRecoverableCoreCleanup(
+                                    reason = "preparing core watchdog recovery attempt $attempt",
+                                    generation = generation,
+                                    initialResult = initialCleanupResult,
+                                )
+                            }
                         } else {
                             initialCleanupResult
                         }
@@ -6397,22 +6752,27 @@ class BoxService(
                             if (!tunAdmissionOpened) {
                                 false
                             } else {
-                                MobileCoreLifecycle.run {
-                                    if (!shouldWatchCore(generation)) return@run false
-                                    if (shouldYieldToExternalVpn("core watchdog recovery before mobile setup")) {
-                                        return@run false
+                                trace.span(RecoveryTrace.Stage.SETUP_GATE, attempt.toLong()) {
+                                    MobileCoreLifecycle.run {
+                                        if (!shouldWatchCore(generation)) return@run false
+                                        if (shouldYieldToExternalVpn("core watchdog recovery before mobile setup")) {
+                                            return@run false
+                                        }
+                                        trace.span(RecoveryTrace.Stage.NATIVE_SETUP, attempt.toLong()) {
+                                            Mobile.setup(
+                                                Settings.baseDir,
+                                                Settings.workingDir,
+                                                Settings.tempDir,
+                                                4L,
+                                                "127.0.0.1:${Settings.grpcServiceModePort}",
+                                                "",
+                                                Settings.debugMode,
+                                                platformInterface,
+                                                trace = trace,
+                                            )
+                                        }
+                                        true
                                     }
-                                    Mobile.setup(
-                                        Settings.baseDir,
-                                        Settings.workingDir,
-                                        Settings.tempDir,
-                                        4L,
-                                        "127.0.0.1:${Settings.grpcServiceModePort}",
-                                        "",
-                                        Settings.debugMode,
-                                        platformInterface,
-                                    )
-                                    true
                                 }
                             }
                         }
@@ -6450,6 +6810,10 @@ class BoxService(
                             "core watchdog recovery attempt $attempt",
                             generation = generation,
                             userSessionEpoch = recoveryUserSessionEpoch,
+                            trace = trace, traceAttempt = attempt.toLong(),
+                            preparedConfig = synchronized(lifecycleLock) {
+                                flutterRestartSession?.takeIf { it.recovering && it.generation == generation }?.prepared
+                            },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -6476,6 +6840,7 @@ class BoxService(
                             ).coerceAtLeast(0L),
                             category = recoveryReasonCategory,
                         )
+                        traceOutcome = RecoveryTrace.Outcome.COMPLETE
                         Log.i(TAG, "core watchdog recovery started mobile core after $attempt attempt(s)")
                         return
                     }
@@ -6485,7 +6850,9 @@ class BoxService(
                 failedAttempts = attempt
                 // A retry is admitted only after both native close and
                 // permission-safe zero-TUN quiescence have completed.
-                val cleanupReady = closeFailedRecoveryRuntime("failed core recovery attempt $attempt", generation)
+                val cleanupReady = trace.span(RecoveryTrace.Stage.RETRY_CLEANUP, attempt.toLong()) {
+                    closeFailedRecoveryRuntime("failed core recovery attempt $attempt", generation)
+                }
                 if (!shouldWatchCore(generation)) return
                 val retryDelayMs = coreRecoveryRetryDelayMs(failedAttempts)
                 if (!cleanupReady) {
@@ -6507,9 +6874,10 @@ class BoxService(
                     Log.w(TAG, "core watchdog recovery cleanup is still pending; retaining fail-closed session")
                 }
                 Log.w(TAG, "core watchdog recovery retry scheduled in ${retryDelayMs}ms")
-                delay(retryDelayMs)
+                trace.span(RecoveryTrace.Stage.RETRY_WAIT, attempt.toLong()) { delay(retryDelayMs) }
             }
         } catch (e: CancellationException) {
+            traceOutcome = RecoveryTrace.Outcome.CANCELLED
             throw e
         } catch (e: Throwable) {
             Log.e(TAG, "core watchdog recovery loop failed", e)
@@ -6534,6 +6902,11 @@ class BoxService(
                 )
             }
         } finally {
+            recoveryStep.finish(when {
+                traceOutcome == RecoveryTrace.Outcome.COMPLETE -> traceOutcome
+                !currentCoroutineContext().isActive || !shouldWatchCore(generation) -> RecoveryTrace.Outcome.CANCELLED
+                else -> traceOutcome
+            })
             val recoveryEndedWithoutOutcome =
                 shouldWatchCore(generation) &&
                     status.value != Status.Started &&
@@ -7313,38 +7686,55 @@ class BoxService(
         reason: String,
         generation: Long? = null,
         userSessionEpoch: Long? = null,
+        trace: RecoveryTrace? = null,
+        traceAttempt: Long = 0L,
+        preparedConfig: NativeResumeConfigStore.PreparedConfig? = null,
     ): Boolean {
+        // Offline admission belongs to the service, outside the native IPC
+        // deadline and lifecycle mutex. Stop/owner replacement wakes this wait.
+        if (!DefaultNetworkMonitor.awaitUsableNetwork(serviceOwnerToken)) return false
+        if (generation != null && !shouldContinueStart(generation)) return false
         val usesTurncoat = if (generation != null) {
             runtimeConfigOwnership.usesTurncoat(generation) ?: false
         } else {
             configUsesTurncoat(configPath)
         }
         val started = try {
-            MobileCoreLifecycle.run {
-                if (generation != null && !shouldContinueStart(generation)) {
-                    return@run false
-                }
-                val lease = if (configPath == Settings.activeConfigPath) {
-                    NativeResumeConfigStore.createPlaintextLease(service, generation ?: currentStartGeneration())
-                } else {
-                    null
-                }
-                val actualPath = lease?.absolutePath ?: configPath
-                try {
-                    if (
-                        generation != null &&
-                        !runtimeConfigOwnership.matches(
-                            generation,
-                            NativeResumeConfigStore.fingerprintPlaintextFile(File(actualPath)),
-                        )
-                    ) {
-                        throw RuntimeConfigIdentityMismatchException()
+            recoveryStep(trace, RecoveryTrace.Stage.SETUP_GATE, traceAttempt) {
+                MobileCoreLifecycle.run {
+                    if (generation != null && !shouldContinueStart(generation)) {
+                        return@run false
                     }
-                    Mobile.start(actualPath, "")
-                } finally {
-                    NativeResumeConfigStore.deleteLease(lease)
+                    val lease = recoveryStep(trace, RecoveryTrace.Stage.CONFIG_LEASE, traceAttempt) {
+                        if (preparedConfig != null || configPath == Settings.activeConfigPath) {
+                            NativeResumeConfigStore.createPlaintextLease(
+                                service,
+                                generation ?: currentStartGeneration(),
+                                preparedConfig,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                    val actualPath = lease?.absolutePath ?: configPath
+                    try {
+                        if (
+                            generation != null &&
+                            !runtimeConfigOwnership.matches(
+                                generation,
+                                NativeResumeConfigStore.fingerprintPlaintextFile(File(actualPath)),
+                            )
+                        ) {
+                            throw RuntimeConfigIdentityMismatchException()
+                        }
+                        recoveryStep(trace, RecoveryTrace.Stage.NATIVE_START, traceAttempt) {
+                            Mobile.start(actualPath, "", trace)
+                        }
+                    } finally {
+                        NativeResumeConfigStore.deleteLease(lease)
+                    }
+                    true
                 }
-                true
             }
         } catch (error: RuntimeConfigIdentityMismatchException) {
             Log.e(TAG, "refusing native start for a superseded runtime configuration")
@@ -7362,7 +7752,9 @@ class BoxService(
         }
         if (!started) return false
         if (generation != null && !shouldContinueStart(generation)) return false
-        return verifyNativeStartupRoute(usesTurncoat, reason, generation)
+        return recoveryStep(trace, RecoveryTrace.Stage.ROUTE_PROOF, traceAttempt) {
+            verifyNativeStartupRoute(usesTurncoat, reason, generation)
+        }
     }
 
     private suspend fun verifyNativeStartupRoute(

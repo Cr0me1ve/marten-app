@@ -8,6 +8,7 @@ import org.json.JSONObject
 import org.json.JSONArray
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 /** Local-only startup diagnostics. Never constructs Firebase, opens a socket or schedules work. */
 internal object EarlyCrashReports {
@@ -21,8 +22,13 @@ internal object EarlyCrashReports {
 
     fun directory(context: Context): File = File(context.noBackupFilesDir, "early-crash-reports")
     private fun preferences(context: Context) = context.getSharedPreferences("local_crash_capture", Context.MODE_PRIVATE)
-    private fun enabled(context: Context) = collectionAllowed ?: context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        .getBoolean("flutter.enable_analytics", true)
+    fun hasConsent(context: Context): Boolean = runCatching {
+        val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        prefs.getLong("flutter.privacy_disclosure_version", 0) == 1L &&
+            prefs.getLong("flutter.crash_reporting_consent_version", 0) == 1L &&
+            prefs.getBoolean("flutter.enable_analytics", false)
+    }.getOrDefault(false)
+    private fun enabled(context: Context) = collectionAllowed ?: hasConsent(context)
 
     fun setCollectionEnabled(context: Context, enabled: Boolean) {
         collectionAllowed = enabled
@@ -166,17 +172,51 @@ internal object EarlyCrashReports {
     }
 
     /** Exact PID stays private and is used solely to identify our intentional core retirement. */
-    @Synchronized fun markExpectedCoreExit(context: Context, pid: Int) {
-        if (!enabled(context) || pid <= 0) return
-        runCatching {
+    @Synchronized fun markExpectedCoreExit(context: Context, pid: Int): String? {
+        if (!enabled(context) || pid <= 0) return null
+        return runCatching {
+            val marker = UUID.randomUUID().toString()
             val destination = File(directory(context), "expected-exits.json")
             val old = if (destination.length() in 1..MAX_BYTES) JSONArray(destination.readText()) else JSONArray()
             val entries = (0 until old.length()).map { old.getJSONObject(it) }.takeLast(HISTORY_LIMIT - 1)
             val updated = JSONArray()
             entries.forEach(updated::put)
-            updated.put(JSONObject().put("pid", pid).put("timestamp_ms", System.currentTimeMillis()))
+            updated.put(JSONObject().put("pid", pid).put("timestamp_ms", System.currentTimeMillis()).put("marker", marker))
             writeAtomic(destination, updated.toString().toByteArray(Charsets.UTF_8))
+            marker
+        }.getOrNull()
+    }
+
+    @Synchronized private fun removeExpectedCoreExit(context: Context, marker: String?) {
+        if (marker == null) return
+        runCatching {
+            val destination = File(directory(context), "expected-exits.json")
+            if (destination.length() !in 1..MAX_BYTES) return@runCatching
+            val entries = JSONArray(destination.readText())
+            val retained = JSONArray()
+            for (index in 0 until entries.length()) {
+                val entry = entries.getJSONObject(index)
+                if (entry.optString("marker") != marker) retained.put(entry)
+            }
+            writeAtomic(destination, retained.toString().toByteArray(Charsets.UTF_8))
         }
+    }
+
+    /** A failed marker write cannot obstruct an authorized safety retirement. */
+    fun recordExpectedCoreKill(context: Context, pid: Int, stillCurrent: () -> Boolean, kill: () -> Unit): Boolean {
+        if (!stillCurrent()) return false
+        val marker = markExpectedCoreExit(context, pid)
+        if (!stillCurrent()) {
+            removeExpectedCoreExit(context, marker)
+            return false
+        }
+        try {
+            kill()
+        } catch (error: Throwable) {
+            removeExpectedCoreExit(context, marker)
+            throw error
+        }
+        return true
     }
 
     private fun expectedCoreExit(context: Context, exit: ApplicationExitInfo): Boolean {

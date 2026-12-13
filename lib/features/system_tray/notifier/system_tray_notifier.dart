@@ -32,6 +32,15 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
   }
 
   Future<void> _initializeTray() async {
+    if (PlatformUtils.isWindows) {
+      final translations = ref.watch(translationsProvider.future);
+      final urlTestDelay = ref.watch(activeProxyNotifierProvider).valueOrNull?.urlTestDelay ?? 0;
+      final connection = ref.watch(connectionNotifierProvider).valueOrNull ?? const Disconnected();
+      final serviceMode = ref.watch(ConfigOptions.serviceMode);
+      await _setTrayState(connection, urlTestDelay, serviceMode, await translations);
+      return;
+    }
+
     final t = await ref.watch(translationsProvider.future);
     final urlTestDelay = await ref
         .watch(activeProxyNotifierProvider.future)
@@ -40,15 +49,16 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
           return OutboundInfo(urlTestDelay: 0);
         })
         .then((connection) => connection.urlTestDelay);
-    final connection = await ref
-        .watch(connectionNotifierProvider.future)
-        .catchError((e) {
-          loggy.warning("error getting connection status", e);
-          return const ConnectionStatus.disconnected();
-        })
-        .then((connection) => _modifyConnectionStatus(connection, urlTestDelay));
+    final connection = await ref.watch(connectionNotifierProvider.future).catchError((e) {
+      loggy.warning("error getting connection status", e);
+      return const ConnectionStatus.disconnected();
+    });
     final serviceMode = ref.watch(ConfigOptions.serviceMode);
+    await _setTrayState(connection, urlTestDelay, serviceMode, t);
+  }
 
+  Future<void> _setTrayState(ConnectionStatus status, int urlTestDelay, ServiceMode serviceMode, Translations t) async {
+    final connection = _modifyConnectionStatus(status, urlTestDelay);
     await trayManager.setIcon(_trayIconPath(connection), isTemplate: PlatformUtils.isMacOS);
     if (!PlatformUtils.isLinux) await trayManager.setToolTip(_trayTooltip(connection, urlTestDelay, t));
     await trayManager.setContextMenu(_trayMenu(connection, serviceMode, t));
@@ -56,7 +66,10 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
 
   Menu _trayMenu(ConnectionStatus connection, ServiceMode serviceMode, Translations t) => Menu(
     items: [
-      if (PlatformUtils.isLinux) ...[MenuItem(key: 'dashboard', label: t.common.dashboard), MenuItem.separator()],
+      if (PlatformUtils.isLinux || PlatformUtils.isWindows) ...[
+        MenuItem(key: 'dashboard', label: t.common.dashboard),
+        MenuItem.separator(),
+      ],
       MenuItem(
         key: 'connection',
         label: switch (connection) {
@@ -143,12 +156,12 @@ class SystemTrayNotifier extends _$SystemTrayNotifier with TrayListener, AppLogg
 
   @override
   Future<void> onTrayIconMouseDown() async {
-    // if (Platform.isMacOS) {
-    //   await trayManager.popUpContextMenu();
-    // } else {
-    //   await ref.read(windowNotifierProvider.notifier).hideOrShow();
-    // }
-    await ref.read(windowNotifierProvider.notifier).showOrHide();
+    final window = ref.read(windowNotifierProvider.notifier);
+    if (PlatformUtils.isWindows) {
+      await window.show();
+      return;
+    }
+    await window.showOrHide();
   }
 
   @override

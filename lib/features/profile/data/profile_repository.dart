@@ -16,6 +16,7 @@ import 'package:marten/features/profile/data/profile_file_transaction.dart';
 import 'package:marten/features/profile/data/profile_mutation_coordinator.dart';
 import 'package:marten/features/profile/data/profile_parser.dart';
 import 'package:marten/features/profile/data/profile_path_resolver.dart';
+import 'package:marten/features/profile/data/profile_refresh_diagnostics.dart';
 import 'package:marten/features/profile/data/temporary_profile_file.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:marten/features/profile/model/profile_failure.dart';
@@ -60,7 +61,10 @@ abstract interface class ProfileRepository {
   TaskEither<ProfileFailure, Unit> offlineUpdate(ProfileEntity nProfile, String nContent);
   TaskEither<ProfileFailure, Unit> validateConfig(String path, String tempPath, String? profileOverride, bool debug);
   TaskEither<ProfileFailure, String> generateConfig(String id);
-  TaskEither<ProfileFailure, String> getRawConfig(String id);
+
+  /// Reads the encrypted canonical profile, restoring its local backup if needed.
+  /// Presentation-only readers can forbid a network repair on their load path.
+  TaskEither<ProfileFailure, String> getRawConfig(String id, {bool allowRemoteRecovery = true});
 }
 
 class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements ProfileRepository {
@@ -499,7 +503,7 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
   }
 
   @override
-  TaskEither<ProfileFailure, String> getRawConfig(String id) {
+  TaskEither<ProfileFailure, String> getRawConfig(String id, {bool allowRemoteRecovery = true}) {
     return TaskEither.tryCatch(() async {
       try {
         return await _mutations.run(() async {
@@ -510,7 +514,18 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
           }
           return raw;
         });
-      } catch (_) {
+      } catch (error) {
+        final diagnostic = error is ProfileFailure
+            ? profileRefreshFailureDiagnostic(error)
+            : profileRefreshUnexpectedErrorDiagnostic(error);
+        loggy.debug(
+          'profile_storage_read outcome=failed category=${diagnostic.category} error_type=${diagnostic.errorType}',
+        );
+        if (!allowRemoteRecovery) {
+          // Do not join an in-flight network repair either: the saved server
+          // list must finish loading independently of internet availability.
+          return _repairConfig(id, CancelToken(), allowRemoteRecovery: false);
+        }
         final existing = _configRepairs[id];
         if (existing != null) return existing;
         final token = CancelToken();
@@ -537,7 +552,7 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
     return raw;
   }
 
-  Future<String> _repairConfig(String id, CancelToken cancelToken) async {
+  Future<String> _repairConfig(String id, CancelToken cancelToken, {bool allowRemoteRecovery = true}) async {
     final profile = (await _profileDataSource.getById(id))?.toEntity();
     if (profile == null) throw const ProfileFailure.notFound();
     try {
@@ -554,9 +569,16 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
         loggy.debug('profile_storage_recovery outcome=restored source=backup');
         return raw;
       });
-    } catch (_) {
+    } catch (error) {
       _checkCancellation(cancelToken);
-      if (profile is! RemoteProfileEntity) rethrow;
+      final diagnostic = error is ProfileFailure
+          ? profileRefreshFailureDiagnostic(error)
+          : profileRefreshUnexpectedErrorDiagnostic(error);
+      loggy.debug(
+        'profile_storage_recovery outcome=unavailable source=local '
+        'category=${diagnostic.category} error_type=${diagnostic.errorType}',
+      );
+      if (!allowRemoteRecovery || profile is! RemoteProfileEntity) rethrow;
     }
     // Use the normal atomic subscription transaction, with the same device
     // identity and no dependency on a foreground native control listener.

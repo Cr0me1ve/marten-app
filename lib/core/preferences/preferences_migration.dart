@@ -1,3 +1,4 @@
+import 'package:marten/singbox/model/singbox_config_enum.dart';
 import 'package:marten/utils/utils.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -56,7 +57,7 @@ class PreferencesVersion1Migration extends PreferencesMigrationStep with InfraLo
         "proxy" || "system-proxy" || "vpn" => serviceMode,
         "systemProxy" => "system-proxy",
         "tun" => "vpn",
-        _ => PlatformUtils.isDesktop ? "system-proxy" : "vpn",
+        _ => ServiceMode.defaultMode.key,
       };
       loggy.debug("changing service-mode from [$serviceMode] to [$newMode]");
       await sharedPreferences.setString("service-mode", newMode);

@@ -229,7 +229,7 @@
         "title": "路由",
         "perAppProxy": {
           "title": "分应用代理",
-          "hideSysApps": "隐藏系统应用",
+          "showAllApps": "显示所有应用",
           "options": {
             "import": {
               "clipboard": "从剪贴板导入选择",

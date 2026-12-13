@@ -177,6 +177,12 @@ class SettingsPage extends HookConsumerWidget {
                   if (context.mounted) context.goNamed('perAppProxy');
                 },
               ),
+            if (PlatformUtils.isWindows)
+              SettingsSection(
+                title: t.pages.settings.routing.windowsApps.title,
+                icon: Icons.apps_rounded,
+                namedLocation: context.namedLocation('windowsAppBypass'),
+              ),
             SettingsSection(
               title: t.pages.settings.dns.title,
               icon: Icons.dns_rounded,

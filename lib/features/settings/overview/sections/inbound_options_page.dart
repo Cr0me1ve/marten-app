@@ -24,6 +24,15 @@ class InboundOptionsPage extends HookConsumerWidget {
             icon: Icons.tune_rounded,
             presentChoice: (value) => value.present(t),
           ),
+          if (PlatformUtils.isWindows)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              child: Text(switch (ref.watch(ConfigOptions.serviceMode)) {
+                ServiceMode.tun => t.pages.settings.inbound.windowsVpnDescription,
+                ServiceMode.systemProxy => t.pages.settings.inbound.windowsSystemProxyDescription,
+                ServiceMode.proxy => t.pages.settings.inbound.windowsProxyDescription,
+              }),
+            ),
           SwitchListTile.adaptive(
             title: Text(t.pages.settings.inbound.strictRoute),
             secondary: const Icon(Icons.merge_rounded),

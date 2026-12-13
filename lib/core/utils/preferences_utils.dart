@@ -1,10 +1,10 @@
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
 import 'package:marten/utils/custom_loggers.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class PreferencesEntry<T, P> with InfraLogger {
-  PreferencesEntry({required this.preferences, required this.key, required this.defaultValue, this.mapFrom, this.mapTo, this.validator});
+  PreferencesEntry({required this.preferences, required this.key, required this.defaultValue, this.mapFrom, this.mapTo, this.validator, this.sensitive = false});
 
   final SharedPreferences preferences;
   final String key;
@@ -12,6 +12,7 @@ class PreferencesEntry<T, P> with InfraLogger {
   final T Function(P value)? mapFrom;
   final P Function(T value)? mapTo;
   final bool Function(T value)? validator;
+  final bool sensitive;
 
   T read() {
     try {
@@ -34,7 +35,11 @@ class PreferencesEntry<T, P> with InfraLogger {
       if (validator?.call(value) ?? true) return value;
       return defaultValue;
     } catch (e, stackTrace) {
-      loggy.warning("error getting preference[$key]: $e", e, stackTrace);
+      if (sensitive) {
+        loggy.warning("error getting private preference[$key]");
+      } else {
+        loggy.warning("error getting preference[$key]: $e", e, stackTrace);
+      }
       return defaultValue;
     }
   }
@@ -44,10 +49,10 @@ class PreferencesEntry<T, P> with InfraLogger {
     if (mapTo != null) {
       mapped = mapTo!(value);
     }
-    loggy.debug("updating preference [$key]($T) to [$mapped]");
+    loggy.debug(sensitive ? "updating private preference [$key]" : "updating preference [$key]($T) to [$mapped]");
     try {
       if (!(validator?.call(value) ?? true)) {
-        loggy.warning("invalid value [$value] for preference [$key]($T)");
+        loggy.warning(sensitive ? "invalid private preference [$key]" : "invalid value [$value] for preference [$key]($T)");
         return false;
       }
 
@@ -60,7 +65,11 @@ class PreferencesEntry<T, P> with InfraLogger {
         _ => throw const FormatException("Invalid Type"),
       };
     } catch (e, stackTrace) {
-      loggy.warning("error updating preference[$key]: $e", e, stackTrace);
+      if (sensitive) {
+        loggy.warning("error updating private preference[$key]");
+      } else {
+        loggy.warning("error updating preference[$key]: $e", e, stackTrace);
+      }
       return false;
     }
   }
@@ -102,10 +111,11 @@ class PreferencesNotifier<T, P> extends StateNotifier<T> {
     bool Function(T value)? validator,
     T? overrideValue,
     List<T>? possibleValues,
+    bool sensitive = false,
   }) => StateNotifierProvider(
     (ref) => PreferencesNotifier._(
       ref: ref,
-      entry: PreferencesEntry<T, P>(preferences: ref.read(sharedPreferencesProvider).requireValue, key: key, defaultValue: defaultValueFunction?.call(ref) ?? defaultValue, mapFrom: mapFrom, mapTo: mapTo, validator: validator),
+      entry: PreferencesEntry<T, P>(preferences: ref.read(sharedPreferencesProvider).requireValue, key: key, defaultValue: defaultValueFunction?.call(ref) ?? defaultValue, mapFrom: mapFrom, mapTo: mapTo, validator: validator, sensitive: sensitive),
       overrideValue: overrideValue,
       possibleValues: possibleValues,
     ),

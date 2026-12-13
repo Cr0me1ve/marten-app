@@ -12,6 +12,7 @@ import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/directories/directories_provider.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/features/connection/data/connection_data_providers.dart';
 import 'package:marten/features/profile/data/background_profile_refresh_scope.dart';
 import 'package:marten/features/profile/data/profile_auto_update_service.dart';
@@ -98,7 +99,9 @@ Future<bool> _runBackgroundRefresh({CancelToken? cancelToken}) async {
   try {
     await container.read(appDirectoriesProvider.future);
     await container.read(appInfoProvider.future);
-    await container.read(sharedPreferencesProvider.future);
+    final preferences = await container.read(sharedPreferencesProvider.future);
+    await preferences.reload();
+    if (!hasAcceptedPrivacyDisclosure(preferences)) return true;
     if (Platform.isAndroid &&
         container.read(Preferences.startedByUser) &&
         !container.read(Preferences.strictVpnRouteVerified)) {

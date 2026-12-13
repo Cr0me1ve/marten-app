@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "window_activation.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -52,6 +53,22 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (marten::HandleTrayWindowActivation(hwnd, message, lparam)) {
+    return 0;
+  }
+
+  if (message == WM_ENDSESSION && wparam != FALSE) {
+    HMODULE core = GetModuleHandleW(L"marten-core.dll");
+    if (core != nullptr) {
+      using EndWindowsSession = void (*)();
+      auto end_session = reinterpret_cast<EndWindowsSession>(
+          GetProcAddress(core, "desktopEndWindowsSession"));
+      if (end_session != nullptr) {
+        end_session();
+      }
+    }
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

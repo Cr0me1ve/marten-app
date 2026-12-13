@@ -92,18 +92,58 @@ void main() {
     expect(core.isSingleChannel(), isFalse);
   });
 
+  test('each explicit background lifecycle owner mints one generation and retires older starts', () {
+    final core = CoreInterfaceMobile();
+
+    expect(core.backgroundLifecycleGeneration, 0);
+    core.beginBackgroundLifecycle();
+    final firstOwnerGeneration = core.backgroundLifecycleGeneration;
+    expect(firstOwnerGeneration, 1);
+    expect(
+      backgroundStartCancelled(startGeneration: firstOwnerGeneration, lifecycleGeneration: firstOwnerGeneration),
+      isFalse,
+    );
+
+    core.beginBackgroundLifecycle();
+    final replacementGeneration = core.backgroundLifecycleGeneration;
+    expect(replacementGeneration, firstOwnerGeneration + 1);
+    expect(
+      backgroundStartCancelled(startGeneration: firstOwnerGeneration, lifecycleGeneration: replacementGeneration),
+      isTrue,
+      reason: 'a replacement lifecycle cannot inherit readiness from its previous owner',
+    );
+    expect(
+      backgroundStartCancelled(startGeneration: replacementGeneration, lifecycleGeneration: replacementGeneration),
+      isFalse,
+    );
+  });
+
   test('Android resume restores foreground control before inspecting the background channel topology', () {
     final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
     final resume = _functionBlock(source, 'Future<void> resumeFront() async');
+    final initialize = resume.indexOf('await init()');
+    final lifecycleFence = resume.indexOf('if (lifecycleGeneration != _frontLifecycleGeneration || !_frontAttached)');
     final foregroundControl = resume.indexOf('await _ensureForegroundControlReady()');
+    final postRestoreFence = resume.indexOf(
+      'if (lifecycleGeneration != _frontLifecycleGeneration || !_frontAttached)',
+      foregroundControl,
+    );
     final healthFailure = resume.indexOf('if (foregroundReady.isLeft())', foregroundControl);
-    final singleChannel = resume.indexOf('if (core.isSingleChannel())', healthFailure);
-    final backgroundLogs = resume.indexOf('await startListeningLogs("bg", core.bgClient);', singleChannel);
+    final backgroundLogs = resume.indexOf('await startListeningLogs("bg", core.bgClient);', healthFailure);
+    final multiChannelGuard = resume.indexOf('if (!core.isSingleChannel())', healthFailure);
+    final observationsResume = resume.indexOf('_uiObservations.resume()', backgroundLogs);
 
+    expect(initialize, isNonNegative);
+    expect(lifecycleFence, greaterThan(initialize));
     expect(foregroundControl, isNonNegative);
+    expect(foregroundControl, greaterThan(lifecycleFence));
+    expect(postRestoreFence, greaterThan(foregroundControl));
     expect(healthFailure, greaterThan(foregroundControl));
-    expect(singleChannel, greaterThan(healthFailure));
-    expect(backgroundLogs, greaterThan(singleChannel));
+    expect(healthFailure, greaterThan(postRestoreFence));
+    expect(multiChannelGuard, greaterThan(healthFailure));
+    expect(backgroundLogs, greaterThan(multiChannelGuard));
+    expect(observationsResume, greaterThan(backgroundLogs));
+    expect(resume, isNot(contains('if (core.isSingleChannel())')));
   });
 
   test('exact Android explicit-stop marker preserves true false and unavailable transport separately', () {
@@ -302,23 +342,43 @@ void main() {
       'if (Platform.isAndroid && androidVpnStartEpoch != null && startStatus is CoreStopped && startStatus.alert == null) {',
     );
     final readiness = setup.indexOf('final startStatus = await _waitForBackgroundServiceReady(');
-    final networkWait = setup.indexOf('await methodChannel.invokeMethod<bool>("await_start_network", androidVpnStartEpoch) ?? false');
+    final networkWait = setup.indexOf(
+      'await methodChannel.invokeMethod<bool>("await_start_network", androidVpnStartEpoch) ?? false',
+    );
     final cancellationCheck = setup.indexOf('if (backgroundStartCancelled(', networkWait);
     final readyResult = setup.indexOf('BackgroundCoreSetupResult.fromStatus(startStatus)', networkWait);
 
     expect(setup, isNotEmpty);
     expect(readiness, isNonNegative);
-    expect(networkWait, greaterThan(readiness), reason: 'the service shell must be gRPC-ready before passive network admission begins');
+    expect(
+      networkWait,
+      greaterThan(readiness),
+      reason: 'the service shell must be gRPC-ready before passive network admission begins',
+    );
     expect(cancellationCheck, greaterThan(networkWait), reason: 'Stop is rechecked after the awaited network callback');
-    expect(readyResult, greaterThan(networkWait), reason: 'fresh native start can be admitted only after the network wait returns');
+    expect(
+      readyResult,
+      greaterThan(networkWait),
+      reason: 'fresh native start can be admitted only after the network wait returns',
+    );
     expect(startupReadyWait, isNotEmpty);
     expect(
       setup,
-      contains('if (Platform.isAndroid && androidVpnStartEpoch != null && startStatus is CoreStopped && startStatus.alert == null) {'),
+      contains(
+        'if (Platform.isAndroid && androidVpnStartEpoch != null && startStatus is CoreStopped && startStatus.alert == null) {',
+      ),
       reason: 'only an admitted manual Android start with a stopped, alert-free shell waits for connectivity',
     );
-    expect(startupReadyWait, isNot(contains('.timeout(')), reason: 'offline time must not consume an online route/RPC timeout');
-    expect(startupReadyWait, isNot(contains('Future.delayed(')), reason: 'network arrival must wake the start through an event, not polling');
+    expect(
+      startupReadyWait,
+      isNot(contains('.timeout(')),
+      reason: 'offline time must not consume an online route/RPC timeout',
+    );
+    expect(
+      startupReadyWait,
+      isNot(contains('Future.delayed(')),
+      reason: 'network arrival must wake the start through an event, not polling',
+    );
     expect(startupReadyWait, contains('if (!networkReady)'));
     expect(startupReadyWait, contains('_isBgClientAvailable = false;'));
     expect(startupReadyWait, contains('return const BackgroundCoreSetupResult.failed(CoreStatus.stopped());'));
@@ -328,7 +388,11 @@ void main() {
     final nativeWait = methodHandler.indexOf('success(BoxService.awaitStartupNetwork(epoch))', epoch);
     expect(channelDispatch, isNonNegative);
     expect(epoch, greaterThan(channelDispatch));
-    expect(nativeWait, greaterThan(epoch), reason: 'the exact Flutter VPN epoch must reach the service-owned passive wait');
+    expect(
+      nativeWait,
+      greaterThan(epoch),
+      reason: 'the exact Flutter VPN epoch must reach the service-owned passive wait',
+    );
     expect(boxService, contains('DefaultNetworkMonitor.awaitUsableNetwork(owner.serviceOwnerToken)'));
     expect(boxService, contains('return available && current()'));
 
@@ -337,7 +401,11 @@ void main() {
     final setupCall = coreStart.indexOf('await core.setupBackground(');
     final freshStart = coreStart.indexOf('await core.bgClient.start(');
     expect(setupCall, isNonNegative);
-    expect(freshStart, greaterThan(setupCall), reason: 'bgClient.start must remain after setupBackground confirms owner-network readiness');
+    expect(
+      freshStart,
+      greaterThan(setupCall),
+      reason: 'bgClient.start must remain after setupBackground confirms owner-network readiness',
+    );
   });
 
   test(

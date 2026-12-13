@@ -229,7 +229,7 @@
         "title": "Perutean",
         "perAppProxy": {
           "title": "Proxy per aplikasi",
-          "hideSysApps": "Sembunyikan aplikasi sistem",
+          "showAllApps": "Tampilkan semua aplikasi",
           "options": {
             "import": {
               "clipboard": "Impor pilihan dari papan klip",

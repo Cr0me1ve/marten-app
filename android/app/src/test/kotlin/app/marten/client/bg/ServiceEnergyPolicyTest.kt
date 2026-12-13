@@ -8,27 +8,50 @@ import org.junit.Test
 
 class ServiceEnergyPolicyTest {
     @Test
-    fun `core watchdog keeps recovery supervision sparse in interactive and background states`() {
-        assertEquals(5_000L, coreWatchdogPollDelayMs(recoveryInProgress = true, deviceInteractive = true))
-        assertEquals(15_000L, coreWatchdogPollDelayMs(recoveryInProgress = true, deviceInteractive = false))
-        assertEquals(15_000L, coreWatchdogPollDelayMs(recoveryInProgress = false, deviceInteractive = true))
-        assertEquals(15_000L, coreWatchdogPollDelayMs(recoveryInProgress = false, deviceInteractive = false))
+    fun `core watchdog cadence stays sparse across recovery and screen states`() {
+        val cases = listOf(
+            WatchdogCase("recovering while interactive", recovering = true, interactive = true, expectedMs = 5_000L),
+            WatchdogCase("recovering with screen off", recovering = true, interactive = false, expectedMs = 15_000L),
+            WatchdogCase("steady while interactive", recovering = false, interactive = true, expectedMs = 15_000L),
+            WatchdogCase("steady with screen off", recovering = false, interactive = false, expectedMs = 15_000L),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedMs,
+                coreWatchdogPollDelayMs(recoveryInProgress = case.recovering, deviceInteractive = case.interactive),
+            )
+        }
     }
 
     @Test
-    fun `contended native recovery admission uses sparse screen-aware exponential fallbacks`() {
-        assertEquals(5_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 0, deviceInteractive = true))
-        assertEquals(5_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 1, deviceInteractive = true))
-        assertEquals(8_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 2, deviceInteractive = true))
-        assertEquals(16_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 3, deviceInteractive = true))
-        assertEquals(32_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 4, deviceInteractive = true))
-        assertEquals(60_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 5, deviceInteractive = true))
-        assertEquals(60_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 99, deviceInteractive = true))
+    fun `contended admission backs off monotonically and caps foreground and background retries`() {
+        val cases = listOf(
+            DelayCase("first interactive retry", 0, true, 5_000L),
+            DelayCase("second interactive retry", 1, true, 5_000L),
+            DelayCase("third interactive retry", 2, true, 8_000L),
+            DelayCase("fourth interactive retry", 3, true, 16_000L),
+            DelayCase("fifth interactive retry", 4, true, 32_000L),
+            DelayCase("interactive cap", 5, true, 60_000L),
+            DelayCase("interactive cap remains stable", 99, true, 60_000L),
+            DelayCase("first screen-off retry", 0, false, 15_000L),
+            DelayCase("screen-off retry below floor", 2, false, 15_000L),
+            DelayCase("screen-off exponential retry", 3, false, 16_000L),
+            DelayCase("screen-off cap", 99, false, 60_000L),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedMs,
+                coreRecoveryAdmissionRetryDelayMs(case.attempts, case.interactive),
+            )
+        }
 
-        assertEquals(15_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 0, deviceInteractive = false))
-        assertEquals(15_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 2, deviceInteractive = false))
-        assertEquals(16_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 3, deviceInteractive = false))
-        assertEquals(60_000L, coreRecoveryAdmissionRetryDelayMs(rejectedAttempts = 99, deviceInteractive = false))
+        for (interactive in listOf(false, true)) {
+            val samples = (0..100).map { coreRecoveryAdmissionRetryDelayMs(it, interactive) }
+            assertTrue("retry delay must never shrink as contention grows", samples.zipWithNext().all { (before, after) -> after >= before })
+            assertTrue("retry delay must remain capped", samples.all { it <= 60_000L })
+        }
     }
 
     @Test
@@ -64,12 +87,20 @@ class ServiceEnergyPolicyTest {
     }
 
     @Test
-    fun `selected route monitor uses immediate bounded degraded checks and shared stable proof cadence`() {
-        assertEquals(5_000L, selectedRouteWatchdogPollDelayMs(degraded = true, deviceInteractive = true))
-        assertEquals(15_000L, selectedRouteWatchdogPollDelayMs(degraded = true, deviceInteractive = false))
-
-        assertEquals(5 * 60_000L, selectedRouteWatchdogPollDelayMs(degraded = false, deviceInteractive = true))
-        assertEquals(30 * 60_000L, selectedRouteWatchdogPollDelayMs(degraded = false, deviceInteractive = false))
+    fun `selected route monitor speeds degraded checks and spaces stable proof by screen state`() {
+        val cases = listOf(
+            RouteDelayCase("degraded and interactive", degraded = true, interactive = true, expectedMs = 5_000L),
+            RouteDelayCase("degraded screen-off floor", degraded = true, interactive = false, expectedMs = 15_000L),
+            RouteDelayCase("stable and interactive", degraded = false, interactive = true, expectedMs = 5 * 60_000L),
+            RouteDelayCase("stable screen-off", degraded = false, interactive = false, expectedMs = 30 * 60_000L),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedMs,
+                selectedRouteWatchdogPollDelayMs(degraded = case.degraded, deviceInteractive = case.interactive),
+            )
+        }
     }
 
     @Test
@@ -96,19 +127,27 @@ class ServiceEnergyPolicyTest {
     }
 
     @Test
-    fun `service CAPTCHA control retry is exponential with a screen-off floor and one-minute cap`() {
-        assertEquals(2_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 0, deviceInteractive = true))
-        assertEquals(4_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 1, deviceInteractive = true))
-        assertEquals(8_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 2, deviceInteractive = true))
-        assertEquals(16_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 3, deviceInteractive = true))
-        assertEquals(32_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 4, deviceInteractive = true))
-        assertEquals(60_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 5, deviceInteractive = true))
-        assertEquals(60_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 99, deviceInteractive = true))
-
-        assertEquals(15_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 0, deviceInteractive = false))
-        assertEquals(15_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 2, deviceInteractive = false))
-        assertEquals(16_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 3, deviceInteractive = false))
-        assertEquals(60_000L, serviceCaptchaControlRetryDelayMs(consecutiveFailures = 99, deviceInteractive = false))
+    fun `service CAPTCHA retry keeps its exponential floor and one minute ceiling`() {
+        val cases = listOf(
+            DelayCase("first interactive retry", 0, true, 2_000L),
+            DelayCase("second interactive retry", 1, true, 4_000L),
+            DelayCase("third interactive retry", 2, true, 8_000L),
+            DelayCase("fourth interactive retry", 3, true, 16_000L),
+            DelayCase("fifth interactive retry", 4, true, 32_000L),
+            DelayCase("interactive cap", 5, true, 60_000L),
+            DelayCase("interactive cap remains stable", 99, true, 60_000L),
+            DelayCase("screen-off floor", 0, false, 15_000L),
+            DelayCase("screen-off floor applies before exponential growth", 2, false, 15_000L),
+            DelayCase("screen-off exponential retry", 3, false, 16_000L),
+            DelayCase("screen-off cap", 99, false, 60_000L),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedMs,
+                serviceCaptchaControlRetryDelayMs(case.attempts, case.interactive),
+            )
+        }
     }
 
     @Test
@@ -209,4 +248,25 @@ class ServiceEnergyPolicyTest {
         }
         error("function $name body does not close")
     }
+
+    private data class DelayCase(
+        val name: String,
+        val attempts: Int,
+        val interactive: Boolean,
+        val expectedMs: Long,
+    )
+
+    private data class WatchdogCase(
+        val name: String,
+        val recovering: Boolean,
+        val interactive: Boolean,
+        val expectedMs: Long,
+    )
+
+    private data class RouteDelayCase(
+        val name: String,
+        val degraded: Boolean,
+        val interactive: Boolean,
+        val expectedMs: Long,
+    )
 }

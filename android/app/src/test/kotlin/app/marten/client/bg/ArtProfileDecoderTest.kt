@@ -25,9 +25,18 @@ class ArtProfileDecoderTest {
     }
 
     @Test
-    fun `rejects malformed or unsupported ART trace headers`() {
-        val error = runCatching { decodeArtProfile("not an ART trace".toByteArray()) }.exceptionOrNull()
-        assertNotNull("malformed trace should be rejected", error)
+    fun `rejects missing truncated and unsupported ART headers`() {
+        val malformed = listOf(
+            "not an ART trace".toByteArray(),
+            "*version\n3\n*end\n".toByteArray(),
+            v3Trace(version = 4),
+            v3Trace(magic = "FAIL"),
+            v3Trace(declaredRecordSize = 5),
+            ByteArray(8 * 1024 * 1024 + 1),
+        )
+        malformed.forEachIndexed { index, bytes ->
+            assertNotNull("malformed ART fixture $index must fail closed", runCatching { decodeArtProfile(bytes) }.exceptionOrNull())
+        }
     }
 
     @Test
@@ -55,18 +64,35 @@ class ArtProfileDecoderTest {
     }
 
     @Test
-    fun `rejects malformed JVMTI rows and oversized private profile content`() {
-        val badRow = """
-            ART_PROFILE outcome=ready clock=thread_cpu_kernel records=1 total_observed_us=10 format=jvmti_kernel_cpu scope=sampled_java_and_native_entry_frames
-            FUNCTION flat_us=10 inclusive_us=10 symbol=/private/path/HotWorker
-        """.trimIndent()
-        assertNotNull("arbitrary path-bearing symbols must fail closed", runCatching { decodeJvmtiProfile(badRow.toByteArray()) }.exceptionOrNull())
-
-        val oversized = ByteArray(2 * 1024 * 1024 + 1) { 'x'.code.toByte() }
-        assertNotNull("JVMTI spool payloads must stay bounded", runCatching { decodeJvmtiProfile(oversized) }.exceptionOrNull())
+    fun `JVMTI decoder rejects malformed counters private rows and oversized content`() {
+        val header = "ART_PROFILE outcome=ready clock=thread_cpu_kernel records=1 total_observed_us=10 format=jvmti_kernel_cpu scope=sampled_java_and_native_entry_frames"
+        for (row in listOf(
+            "FUNCTION flat_us=10 inclusive_us=10 symbol=/private/path/HotWorker",
+            "FUNCTION flat_us=-1 inclusive_us=10 symbol=HotWorker",
+            "FUNCTION flat_us=ten inclusive_us=10 symbol=HotWorker",
+            "STACK value_us=10 frames=https://private.example.test/token",
+            "UNRECOGNIZED secret=value",
+        )) {
+            assertNotNull("unsafe spool row must be rejected", runCatching { decodeJvmtiProfile((header + "\n" + row).toByteArray()) }.exceptionOrNull())
+        }
+        for (invalidHeader in listOf(header.replace("records=1", "records=missing"), header.replace("total_observed_us=10", "total_observed_us=missing"))) {
+            assertNotNull(runCatching { decodeJvmtiProfile(invalidHeader.toByteArray()) }.exceptionOrNull())
+        }
+        assertNotNull("spool allocation stays bounded", runCatching { decodeJvmtiProfile(ByteArray(2 * 1024 * 1024 + 1)) }.exceptionOrNull())
     }
 
-    private fun v3Trace(): ByteArray {
+    @Test
+    fun `empty JVMTI capture is explicitly no samples rather than measured zero load`() {
+        val header = "ART_PROFILE outcome=no_samples clock=thread_cpu_kernel records=0 total_observed_us=0 format=jvmti_kernel_cpu scope=sampled_java_and_native_entry_frames\n"
+        val summary = decodeJvmtiProfile(header.toByteArray())
+        assertEquals("no_samples", summary.status)
+        assertEquals(0, summary.records)
+        assertEquals(0L, summary.totalCpuUs)
+        assertEquals(header, summary.text)
+        assertEquals(header, summary.historyText)
+    }
+
+    private fun v3Trace(version: Int = 3, magic: String = "SLOW", declaredRecordSize: Int = 18): ByteArray {
         val textHeader = """*version
 3
 clock=thread-cpu
@@ -83,12 +109,12 @@ clock=thread-cpu
         val out = ByteArrayOutputStream()
         out.write(headerBytes)
         val binaryHeader = ByteBuffer.allocate(headerSize).order(ByteOrder.LITTLE_ENDIAN)
-        binaryHeader.put("SLOW".toByteArray(StandardCharsets.US_ASCII))
-        binaryHeader.putShort(3.toShort())
+        binaryHeader.put(magic.toByteArray(StandardCharsets.US_ASCII))
+        binaryHeader.putShort(version.toShort())
         binaryHeader.putShort(headerSize.toShort())
         binaryHeader.putInt(0) // start time
         binaryHeader.putInt(0) // record count
-        binaryHeader.putShort(recordSize.toShort())
+        binaryHeader.putShort(declaredRecordSize.toShort())
         out.write(binaryHeader.array())
         listOf(
             Record(method = 0x100, time = 100),

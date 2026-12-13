@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.marten.client.Application
 import app.marten.client.Settings
+import app.marten.client.crashreporting.EarlyCrashReports
 import app.marten.core.libbox.InterfaceUpdateListener
 import app.marten.core.libbox.PlatformInterface
 import java.util.concurrent.CompletableFuture
@@ -158,35 +159,86 @@ internal object RemoteMobile {
         // Cleanup cannot suppress the authoritative process-death notification.
         runCatching { retiredLease?.close() }
     }
-    private fun terminate(owner: Session) = synchronized(owner) {
+    private fun terminate(
+        owner: Session,
+        trace: RecoveryTrace = RecoveryDiagnostics.trace(Application.application, component = "core_ipc"),
+    ) = synchronized(owner) {
         assertWorker()
         if (owner.died.count == 0L) return@synchronized
         check(owner.pid > 0 && owner.pid != Process.myPid()) { "No exact core process identity" }
         // Preserve the packet sink before cancellation can affect the native TUN.
-        val protectionPreserved = beforeForcedDeath?.invoke() != false
+        val protectionPreserved = trace.call(RecoveryTrace.Stage.BLOCKER) {
+            beforeForcedDeath?.invoke() != false
+        }
         check(protectionPreserved) { "Traffic protection not preserved" }
         val cancelled = CompletableFuture<Bundle>()
         runCatching {
             owner.remote?.submit(Bundle().apply { putString("op", "cancel") }, object : ICoreResult.Stub() {
                 override fun complete(result: Bundle) { cancelled.complete(result) }
             })
-            cancelled.get(500L, TimeUnit.MILLISECONDS)
+            trace.call(RecoveryTrace.Stage.FORCE_CANCEL) {
+                cancelled.get(500L, TimeUnit.MILLISECONDS)
+            }
         }
         // Concurrent lifecycle deadlines share one retirement; never signal a PID twice.
         if (owner.died.count == 0L) return@synchronized
         val exactPid = owner.lifetime.beginRetirement(protectionPreserved)
         owner.retired.set(true)
-        platformLease?.takeIf { it.owner === owner }?.close()
-        Process.killProcess(exactPid)
-        check(owner.died.await(DEATH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) { "Core death not confirmed" }
+        trace.call(RecoveryTrace.Stage.PLATFORM_CLOSE) {
+            platformLease?.takeIf { it.owner === owner }?.close()
+        }
+        trace.call(RecoveryTrace.Stage.FORCE_KILL) {
+            EarlyCrashReports.recordExpectedCoreKill(
+                Application.application,
+                exactPid,
+                stillCurrent = { owner.died.count != 0L && current === owner && owner.pid == exactPid },
+                kill = { Process.killProcess(exactPid) },
+            )
+        }
+        val deathWait = trace.begin(RecoveryTrace.Stage.PROCESS_DEATH)
+        try {
+            val died = owner.died.await(DEATH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            deathWait.finish(if (died) RecoveryTrace.Outcome.COMPLETE else RecoveryTrace.Outcome.TIMEOUT)
+            check(died) { "Core death not confirmed" }
+        } catch (error: Throwable) {
+            deathWait.finish(RecoveryTrace.Outcome.FAILED)
+            throw error
+        }
         // binderDied is the barrier. No new bind/setup is permitted ahead of it.
     }
     private fun call(op: String, timeoutMs: Long = 15_000L, create: Boolean = true,
-        exactOwner: Session? = null, fill: Bundle.() -> Unit = {}): Bundle {
+        exactOwner: Session? = null, trace: RecoveryTrace? = null, fill: Bundle.() -> Unit = {}): Bundle {
+        val stage = when (op) {
+            "setup" -> RecoveryTrace.Stage.IPC_SETUP
+            "start" -> RecoveryTrace.Stage.IPC_START
+            "close" -> RecoveryTrace.Stage.IPC_CLOSE
+            "cancel" -> RecoveryTrace.Stage.IPC_CANCEL
+            "reset", "recover", "sync_network" -> RecoveryTrace.Stage.IPC_RESET
+            else -> null
+        }
+        val operationTrace = trace ?: stage?.let {
+            RecoveryDiagnostics.trace(Application.application, component = "core_ipc")
+        }
+        return if (operationTrace != null && stage != null) {
+            operationTrace.call(stage) { callTraced(op, timeoutMs, create, exactOwner, operationTrace, fill) }
+        } else callTraced(op, timeoutMs, create, exactOwner, operationTrace, fill)
+    }
+
+    private fun callTraced(op: String, timeoutMs: Long, create: Boolean,
+        exactOwner: Session?, trace: RecoveryTrace?, fill: Bundle.() -> Unit): Bundle {
         assertWorker()
-        val owner = exactOwner ?: (if (create) session() else current) ?: return Bundle().apply { putBoolean("ok", true) }
+        val owner = exactOwner ?: (if (create) {
+            if (trace == null) session() else trace.call(RecoveryTrace.Stage.BIND) { session() }
+        } else current) ?: return Bundle().apply { putBoolean("ok", true) }
         if (owner.retired.get()) {
-            check(owner.died.await(DEATH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) { "Core retirement incomplete" }
+            val deathWait = trace?.begin(RecoveryTrace.Stage.PROCESS_DEATH)
+            try {
+                check(owner.died.await(DEATH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) { "Core retirement incomplete" }
+                deathWait?.finish()
+            } catch (error: Throwable) {
+                deathWait?.finish(RecoveryTrace.Outcome.FAILED)
+                throw error
+            }
             if (op == "close" || op == "cancel") return Bundle().apply { putBoolean("ok", true) }
             error("Core operation belongs to a retired process")
         }
@@ -194,15 +246,20 @@ internal object RemoteMobile {
         val response = CompletableFuture<Bundle>()
         owner.pending.add(response)
         try {
-            owner.remote!!.submit(Bundle().apply { putString("op", op); fill() }, object : ICoreResult.Stub() {
-                override fun complete(result: Bundle) { response.complete(result) }
-            })
-            val result = response.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val submit = {
+                owner.remote!!.submit(Bundle().apply { putString("op", op); fill() }, object : ICoreResult.Stub() {
+                    override fun complete(result: Bundle) { response.complete(result) }
+                })
+            }
+            if (trace == null) submit() else trace.call(RecoveryTrace.Stage.IPC_SEND, block = submit)
+            val result = if (trace == null) response.get(timeoutMs, TimeUnit.MILLISECONDS) else {
+                trace.call(RecoveryTrace.Stage.IPC_WAIT) { response.get(timeoutMs, TimeUnit.MILLISECONDS) }
+            }
             check(current === owner && owner.lifetime.acceptsCallbacks()) { "Stale core result" }
             check(result.getBoolean("ok")) { "Native core operation failed: ${result.getString("error")}" }
             return result
         } catch (error: java.util.concurrent.TimeoutException) {
-            terminate(owner)
+            if (trace == null) terminate(owner) else terminate(owner, trace)
             if (op == "close") return Bundle().apply { putBoolean("ok", true) }
             throw IllegalStateException("Core operation deadline exceeded", error)
         } catch (error: Throwable) {
@@ -212,25 +269,46 @@ internal object RemoteMobile {
     }
 
     fun setup(base: String, work: String, temp: String, mode: Long, listen: String,
-        secret: String, debug: Boolean, platform: PlatformInterface?) {
-        val owner = session()
+        secret: String, debug: Boolean, platform: PlatformInterface?, trace: RecoveryTrace? = null) {
+        val operationTrace = trace ?: RecoveryDiagnostics.trace(Application.application, component = "core_ipc")
+        val owner = operationTrace.call(RecoveryTrace.Stage.BIND) { session() }
         val lease = platform?.let { PlatformLease(owner, it) }
         if (lease != null) {
             platformLease?.close()
             platformLease = lease
         }
-        call("setup", exactOwner = owner, fill = {
+        call("setup", exactOwner = owner, trace = operationTrace, fill = {
             putString("base", base); putString("work", work); putString("temp", temp); putLong("mode", mode)
             putString("listen", listen); putString("secret", secret); putBoolean("debug", debug)
             putBoolean("disableMemoryLimit", Settings.disableMemoryLimit)
             lease?.let { putBinder("platform", it.binder) }
         })
     }
-    fun start(path: String, content: String) { call("start", 20_000L) { putString("path", path); putString("content", content) } }
-    fun cancelStart(): Boolean = call("cancel", 1_000L, create = false).getBoolean("value")
-    fun close(mode: Long) { call("close", 4_000L, create = false) { putLong("mode", mode) } }
+    fun start(path: String, content: String, trace: RecoveryTrace? = null) { call("start", 20_000L, trace = trace) { putString("path", path); putString("content", content) } }
+    fun cancelStart(trace: RecoveryTrace? = null): Boolean = call("cancel", 1_000L, create = false, trace = trace).getBoolean("value")
+    fun close(mode: Long, trace: RecoveryTrace? = null) { call("close", 4_000L, create = false, trace = trace) { putLong("mode", mode) } }
     fun resetNetwork() { call("reset", 5_000L) }
     fun resetNetworkForRouteRecovery() { call("recover", 5_000L) }
+    suspend fun synchronizeNetwork(
+        epoch: Long,
+        forceRouteRecovery: Boolean = false,
+        isCurrent: () -> Boolean,
+    ): Boolean {
+        // Capture before suspension: recovery may replace the Binder while the
+        // service's start/network generations stay the same.
+        val owner = current ?: error("Missing core network owner")
+        return synchronizeBoundCoreNetwork(
+            owner = owner,
+            isOwnerCurrent = { current === it && !it.retired.get() && it.lifetime.acceptsCallbacks() },
+            isCurrent = isCurrent,
+            synchronize = { exactOwner ->
+                call("sync_network", 5_000L, create = false, exactOwner = exactOwner) {
+                    putLong("epoch", epoch)
+                    putBoolean("force", forceRouteRecovery)
+                }
+            },
+        )
+    }
     fun setDebug(debug: Boolean) { call("debug") { putBoolean("debug", debug) } }
     fun getServerPublicKey(): ByteArray = call("key").getByteArray("value") ?: byteArrayOf()
     fun runtimeState(): String = if (current?.remote != null) "core_process=attached" else "core_process=absent"
@@ -239,8 +317,7 @@ internal object RemoteMobile {
     fun updateCrashReporting(enabled: Boolean? = null, network: android.net.Network? = null) {
         val owner = current ?: return
         if (!owner.lifetime.acceptsCallbacks()) return
-        val optIn = enabled ?: Application.application.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            .getBoolean("flutter.enable_analytics", true)
+        val optIn = (enabled ?: true) && app.marten.client.crashreporting.EarlyCrashReports.hasConsent(Application.application)
         val verifiedNetwork = network ?: if (Settings.strictVpnRouteVerified) {
             Application.connectivity.allNetworks.firstOrNull {
                 val capabilities = Application.connectivity.getNetworkCapabilities(it)
@@ -259,11 +336,16 @@ internal object RemoteMobile {
     }
     private class PlatformLease(val owner: Session, private val platform: PlatformInterface) {
         private val active = AtomicBoolean(true)
+        private val listenerLock = Any()
         @Volatile private var listener: InterfaceUpdateListener? = null
+        private var listenerBinder: IBinder? = null
         fun close() {
             active.set(false)
-            listener?.let { platform.closeDefaultInterfaceMonitor(it) }
-            listener = null
+            synchronized(listenerLock) {
+                listener?.let { platform.closeDefaultInterfaceMonitor(it) }
+                listener = null
+                listenerBinder = null
+            }
         }
         val binder = object : ICorePlatform.Stub() {
             override fun openTun(options: Bundle): ParcelFileDescriptor {
@@ -287,24 +369,44 @@ internal object RemoteMobile {
                             else platform.protectSocket(it.fd)
                         }
                     }
-                    "owner" -> response.putInt("value", platform.findConnectionOwner(
-                        request.getInt("protocol"), request.getString("source"), request.getInt("sourcePort"),
-                        request.getString("destination"), request.getInt("destinationPort"),
-                    ))
+                    "owner" -> {
+                        val uid = platform.findConnectionOwner(
+                            request.getInt("protocol"), request.getString("source"), request.getInt("sourcePort"),
+                            request.getString("destination"), request.getInt("destinationPort"),
+                        )
+                        check(active.get() && current === owner && owner.lifetime.acceptsCallbacks()) {
+                            "Stale core platform lease"
+                        }
+                        response.putInt("value", uid)
+                    }
                     "monitor" -> {
-                        val callback = ICoreResult.Stub.asInterface(request.getBinder("listener"))
-                        val proxy = object : InterfaceUpdateListener {
+                        val callback = ICoreNetworkListener.Stub.asInterface(request.getBinder("network_listener"))
+                        val proxy = object : NetworkEpochInterfaceListener {
                             override fun updateDefaultInterface(name: String, index: Int) {
-                                if (active.get() && current === owner) runCatching {
-                                    callback.complete(Bundle().apply { putString("name", name); putInt("index", index) })
+                                if (active.get() && current === owner && listener === this) runCatching {
+                                    callback.update(name, index, 0L)
                                 }
                             }
+                            override fun updateDefaultInterfaceForNetwork(name: String, index: Int, epoch: Long) {
+                                check(active.get() && current === owner && listener === this) { "Stale core interface owner" }
+                                callback.update(name, index, epoch)
+                            }
                         }
-                        listener?.let { platform.closeDefaultInterfaceMonitor(it) }
-                        listener = proxy
-                        platform.startDefaultInterfaceMonitor(proxy)
+                        synchronized(listenerLock) {
+                            check(active.get() && current === owner) { "Stale core interface owner" }
+                            listener?.let { platform.closeDefaultInterfaceMonitor(it) }
+                            listener = proxy
+                            listenerBinder = callback.asBinder()
+                            platform.startDefaultInterfaceMonitor(proxy)
+                        }
                     }
-                    "unmonitor" -> { listener?.let { platform.closeDefaultInterfaceMonitor(it) }; listener = null }
+                    "unmonitor" -> synchronized(listenerLock) {
+                        if (listenerBinder == request.getBinder("network_listener")) {
+                            listener?.let { platform.closeDefaultInterfaceMonitor(it) }
+                            listener = null
+                            listenerBinder = null
+                        }
+                    }
                     "log" -> (platform as? PlatformInterfaceWrapper)?.writePlatformLog(request.getString("message").orEmpty())
                     else -> error("Unknown platform request")
                 }

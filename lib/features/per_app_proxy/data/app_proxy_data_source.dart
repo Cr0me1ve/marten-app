@@ -10,8 +10,7 @@ part 'app_proxy_data_source.g.dart';
 abstract interface class AppProxyDataSource {
   Future<void> updatePkg({required String pkg, required AppProxyMode mode});
   Stream<List<AppProxyEntry>> watchAll({required AppProxyMode mode});
-  Stream<List<AppProxyEntry>> watchFilterForDisplay({required Set<String> phonePkgs, required AppProxyMode mode});
-  Stream<List<String>> watchActivePackages({required Set<String> phonePkgs, required AppProxyMode mode});
+  Stream<List<String>> watchActivePackages({required AppProxyMode mode});
   Future<List<String>> getActivePackages({required AppProxyMode mode});
   Future<List<String>> getPkgsByFlag({required PkgFlag flag, required AppProxyMode mode});
   Future<void> importPkgs({required PerAppProxyBackup backup});
@@ -69,51 +68,23 @@ class AppProxyDao extends DatabaseAccessor<Db> with _$AppProxyDaoMixin, InfraLog
   }
 
   @override
-  Stream<List<AppProxyEntry>> watchFilterForDisplay({required Set<String> phonePkgs, required AppProxyMode mode}) {
-    if (phonePkgs.isEmpty) return Stream.value([]);
-
-    return (select(appProxyEntries)..where((tbl) {
-          final modeFilter = tbl.mode.equalsValue(mode);
-          final packageFilter = tbl.pkgName.isIn(phonePkgs);
-          return modeFilter & packageFilter;
-        }))
-        .watch();
-  }
-
-  @override
-  Stream<List<String>> watchActivePackages({required Set<String> phonePkgs, required AppProxyMode mode}) {
-    if (phonePkgs.isEmpty) return Stream.value([]);
-
-    final query = selectOnly(appProxyEntries)..addColumns([appProxyEntries.pkgName]);
-
-    final modeFilter = appProxyEntries.mode.equalsValue(mode);
-    final packageFilter = appProxyEntries.pkgName.isIn(phonePkgs);
-    final isForceDeselectionSet = appProxyEntries.flags
-        .bitwiseAnd(Constant(PkgFlag.forceDeselection.value))
-        .equals(PkgFlag.forceDeselection.value);
-
-    final combinedFilter = modeFilter & packageFilter & isForceDeselectionSet.not();
-
-    query.where(combinedFilter);
-
-    return query.watch().map((rows) {
-      return rows.map((row) => row.read(appProxyEntries.pkgName)!).toList();
-    });
-  }
+  Stream<List<String>> watchActivePackages({required AppProxyMode mode}) => _activePackages(mode).watch();
 
   /// Returns the configured active set without enumerating installed apps.
   /// Android validates package installation while applying the VPN Builder
   /// plan; keeping this DB read platform-free makes user changes write-through
   /// to native preferences before a mode switch can start the VPN.
   @override
-  Future<List<String>> getActivePackages({required AppProxyMode mode}) {
+  Future<List<String>> getActivePackages({required AppProxyMode mode}) => _activePackages(mode).get();
+
+  Selectable<String> _activePackages(AppProxyMode mode) {
     final query = selectOnly(appProxyEntries)..addColumns([appProxyEntries.pkgName]);
     final isForceDeselectionSet = appProxyEntries.flags
         .bitwiseAnd(Constant(PkgFlag.forceDeselection.value))
         .equals(PkgFlag.forceDeselection.value);
 
     query.where(appProxyEntries.mode.equalsValue(mode) & isForceDeselectionSet.not());
-    return query.map((row) => row.read(appProxyEntries.pkgName)!).get();
+    return query.map((row) => row.read(appProxyEntries.pkgName)!);
   }
 
   @override

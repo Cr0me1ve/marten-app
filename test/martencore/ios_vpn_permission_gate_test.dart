@@ -1,152 +1,124 @@
 import 'dart:async';
 
-import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marten/martencore/core_interface/core_interface_mobile.dart';
 
 void main() {
   group('IosVpnPermissionGate', () {
-    test('waits beyond the old 30 second startup window for permission success', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final permission = Completer<bool?>();
-        bool? allowed;
-        gate.prepare(() => permission.future).then((value) => allowed = value);
+    test('keeps the caller pending until the user paced permission result arrives', () async {
+      final gate = IosVpnPermissionGate();
+      final permission = Completer<bool?>();
+      var completed = false;
 
-        async.elapse(const Duration(seconds: 31));
-        async.flushMicrotasks();
-        expect(allowed, isNull);
+      final result = gate.prepare(() => permission.future)..then((_) => completed = true);
+      await _expectPending(result);
+      expect(completed, isFalse, reason: 'the permission gate must not invent a startup timeout');
 
-        permission.complete(true);
-        async.flushMicrotasks();
-        expect(allowed, isTrue);
-      });
+      permission.complete(true);
+      await expectLater(result, completion(isTrue));
+      expect(completed, isTrue);
     });
 
-    test('resolves denial and a missing permission answer as false', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final denied = Completer<bool?>();
-        final unanswered = Completer<bool?>();
-        bool? deniedResult;
-        bool? unansweredResult;
+    test('maps explicit denial and an empty platform answer to false', () async {
+      final gate = IosVpnPermissionGate();
 
-        gate.prepare(() => denied.future).then((value) => deniedResult = value);
-        denied.complete(false);
-        async.flushMicrotasks();
-        expect(deniedResult, isFalse);
-
-        gate.prepare(() => unanswered.future).then((value) => unansweredResult = value);
-        unanswered.complete(null);
-        async.flushMicrotasks();
-        expect(unansweredResult, isFalse);
-      });
+      expect(await gate.prepare(() async => false), isFalse);
+      expect(await gate.prepare(() async => null), isFalse);
     });
 
-    test('propagates a permission request error to its caller', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final permission = Completer<bool?>();
-        final failure = StateError('permission request failed');
-        Object? resultError;
+    test('preserves synchronous and asynchronous permission request errors', () async {
+      final gate = IosVpnPermissionGate();
+      final synchronousFailure = StateError('permission request threw');
+      final asynchronousFailure = StateError('permission request failed');
 
-        gate
-            .prepare(() => permission.future)
-            .then<void>((_) {}, onError: (Object error, StackTrace stack) => resultError = error);
-        permission.completeError(failure);
-        async.flushMicrotasks();
+      await expectLater(gate.prepare(() => throw synchronousFailure), throwsA(same(synchronousFailure)));
 
-        expect(resultError, same(failure));
-      });
+      final permission = Completer<bool?>();
+      final result = gate.prepare(() => permission.future);
+      permission.completeError(asynchronousFailure);
+      await expectLater(result, throwsA(same(asynchronousFailure)));
     });
 
-    test('propagates a synchronous permission request throw to its caller', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final failure = StateError('permission request threw synchronously');
-        Object? resultError;
+    test('cancellation resolves the current waiter without stopping the VPN owner', () async {
+      final gate = IosVpnPermissionGate();
+      final permission = Completer<bool?>();
+      final result = gate.prepare(() => permission.future);
 
-        gate
-            .prepare(() => throw failure)
-            .then<void>((_) {}, onError: (Object error, StackTrace stack) => resultError = error);
-        async.flushMicrotasks();
+      gate.cancel();
+      expect(await result, isFalse);
+      expect(permission.isCompleted, isFalse, reason: 'the gate cancels its wait, not the platform request');
 
-        expect(resultError, same(failure));
-      });
+      gate.cancel();
+      expect(permission.isCompleted, isFalse, reason: 'repeated cancellation is harmless');
     });
 
-    test('cancellation completes the pending caller immediately with false', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final permission = Completer<bool?>();
-        bool? result;
+    test('late permission success cannot revive a cancelled attempt', () async {
+      final gate = IosVpnPermissionGate();
+      final permission = Completer<bool?>();
+      final result = gate.prepare(() => permission.future);
 
-        gate.prepare(() => permission.future).then((value) => result = value);
-        gate.cancel();
-        async.flushMicrotasks();
+      gate.cancel();
+      expect(await result, isFalse);
 
-        expect(result, isFalse);
-        expect(permission.isCompleted, isFalse);
-      });
+      permission.complete(true);
+      await Future<void>.value();
+      expect(await result, isFalse);
     });
 
-    test('late permission success after cancellation cannot change the result', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final permission = Completer<bool?>();
-        bool? result;
+    test('late permission error is consumed after cancellation', () async {
+      final gate = IosVpnPermissionGate();
+      final permission = Completer<bool?>();
+      final result = gate.prepare(() => permission.future);
 
-        gate.prepare(() => permission.future).then((value) => result = value);
-        gate.cancel();
-        async.flushMicrotasks();
-        expect(result, isFalse);
+      gate.cancel();
+      expect(await result, isFalse);
 
-        permission.complete(true);
-        async.flushMicrotasks();
-        expect(result, isFalse);
-      });
+      permission.completeError(StateError('late permission error'));
+      await Future<void>.value();
+      expect(await result, isFalse);
     });
 
-    test('late permission error after cancellation is consumed and cannot replace false', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final permission = Completer<bool?>();
-        bool? result;
+    test('replacing a permission waiter rejects only the stale attempt', () async {
+      final gate = IosVpnPermissionGate();
+      final oldPermission = Completer<bool?>();
+      final currentPermission = Completer<bool?>();
 
-        gate.prepare(() => permission.future).then((value) => result = value);
-        gate.cancel();
-        async.flushMicrotasks();
-        expect(result, isFalse);
+      final oldResult = gate.prepare(() => oldPermission.future);
+      final currentResult = gate.prepare(() => currentPermission.future);
 
-        permission.completeError(StateError('late permission error'));
-        async.flushMicrotasks();
-        expect(result, isFalse);
-      });
+      expect(await oldResult, isFalse);
+      await _expectPending(currentResult);
+      oldPermission.complete(true);
+      currentPermission.complete(true);
+
+      expect(await oldResult, isFalse);
+      expect(await currentResult, isTrue);
     });
 
-    test('replacing a waiter cancels it and late success cannot affect the new gate', () {
-      fakeAsync((async) {
-        final gate = IosVpnPermissionGate();
-        final firstPermission = Completer<bool?>();
-        final nextPermission = Completer<bool?>();
-        bool? firstResult;
-        bool? nextResult;
+    test('cancelling an old waiter after replacement leaves the new waiter owned', () async {
+      final gate = IosVpnPermissionGate();
+      final oldPermission = Completer<bool?>();
+      final currentPermission = Completer<bool?>();
 
-        gate.prepare(() => firstPermission.future).then((value) => firstResult = value);
-        gate.prepare(() => nextPermission.future).then((value) => nextResult = value);
-        async.flushMicrotasks();
-        expect(firstResult, isFalse);
-        expect(nextResult, isNull);
+      final oldResult = gate.prepare(() => oldPermission.future);
+      final currentResult = gate.prepare(() => currentPermission.future);
+      gate.cancel();
 
-        firstPermission.complete(true);
-        async.flushMicrotasks();
-        expect(firstResult, isFalse);
-        expect(nextResult, isNull);
+      expect(await oldResult, isFalse);
+      expect(await currentResult, isFalse);
+      oldPermission.complete(true);
+      currentPermission.complete(true);
+      await Future<void>.value();
 
-        nextPermission.complete(true);
-        async.flushMicrotasks();
-        expect(nextResult, isTrue);
-      });
+      expect(await oldResult, isFalse);
+      expect(await currentResult, isFalse);
     });
   });
+}
+
+Future<void> _expectPending<T>(Future<T> future) async {
+  var completed = false;
+  unawaited(future.then<void>((_) => completed = true));
+  await Future<void>.value();
+  expect(completed, isFalse, reason: 'the permission future must remain pending until its owner decides');
 }

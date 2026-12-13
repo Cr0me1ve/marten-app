@@ -1,16 +1,13 @@
 package app.marten.client
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
-import android.util.Base64
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import app.marten.client.Application.Companion.packageManager
@@ -21,8 +18,6 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 import io.flutter.plugin.common.StandardMethodCodec
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 
 
@@ -90,7 +85,8 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
     data class AppItem(
         @SerializedName("package-name") val packageName: String,
         @SerializedName("name") val name: String,
-        @SerializedName("is-system-app") val isSystemApp: Boolean
+        @SerializedName("is-system-app") val isSystemApp: Boolean,
+        @SerializedName("has-launcher") val hasLauncher: Boolean,
     )
 
     @SuppressLint("BatteryLife")
@@ -156,69 +152,53 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
             }
 
             Trigger.GetInstalledPackages.method -> {
-                GlobalScope.launch {
-                    result.runCatching {
-                        val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            PackageManager.GET_PERMISSIONS or PackageManager.MATCH_UNINSTALLED_PACKAGES
-                        } else {
-                            @Suppress("DEPRECATION")
-                            PackageManager.GET_PERMISSIONS or PackageManager.GET_UNINSTALLED_PACKAGES
-                        }
-                        val installedPackages =
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                packageManager.getInstalledPackages(
-                                    PackageManager.PackageInfoFlags.of(
-                                        flag.toLong()
-                                    )
-                                )
-                            } else {
-                                @Suppress("DEPRECATION")
-                                packageManager.getInstalledPackages(flag)
-                            }
-                        val list = mutableListOf<AppItem>()
-                        installedPackages.forEach {
-                            if (it.packageName != Application.application.packageName &&
-                                (it.requestedPermissions?.contains(Manifest.permission.INTERNET) == true
-                                        || it.packageName == "android")
-                            ) {
-                                list.add(
-                                    AppItem(
-                                        it.packageName,
-                                        it.applicationInfo?.loadLabel(packageManager).toString(),
-                                        (it.applicationInfo?.flags?.and(ApplicationInfo.FLAG_SYSTEM) == 1)
-                                    )
-                                )
-                            }
-                        }
-                        list.sortBy { it.name }
-                        success(gson.toJson(list))
-                    }
+                // This channel already runs on a background task queue.
+                runCatching { installedAppCatalog() }.fold(result::success) {
+                    result.error("installed_apps", "Could not read installed applications", null)
                 }
             }
 
             Trigger.GetPackagesIcon.method -> {
-                result.runCatching {
-                    val args = call.arguments as Map<*, *>
-                    val packageName =
-                        args["packageName"] as String
-                    val drawable = packageManager.getApplicationIcon(packageName)
-                    val bitmap = Bitmap.createBitmap(
-                        drawable.intrinsicWidth,
-                        drawable.intrinsicHeight,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    val canvas = Canvas(bitmap)
-                    drawable.setBounds(0, 0, canvas.width, canvas.height)
-                    drawable.draw(canvas)
-                    val byteArrayOutputStream = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, byteArrayOutputStream)
-                    val base64: String =
-                        Base64.encodeToString(byteArrayOutputStream.toByteArray(), Base64.NO_WRAP)
-                    success(base64)
-                }
+                val packageName = call.argument<String>("packageName")
+                val icon = packageName?.let { runCatching { appIcon(it) }.getOrNull() }
+                result.success(icon)
             }
 
             else -> result.notImplemented()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installedAppCatalog(): String {
+        val ownPackage = Application.application.packageName
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val launchablePackages = packageManager.queryIntentActivities(launcherIntent, 0)
+            .mapTo(HashSet()) { it.activityInfo.packageName }
+        val installed = packageManager.getInstalledApplications(0)
+            .mapNotNull { app ->
+                if (app.packageName == ownPackage) return@mapNotNull null
+                AppItem(
+                    app.packageName,
+                    app.loadLabel(packageManager).toString(),
+                    app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
+                    app.packageName in launchablePackages,
+                )
+            }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { app: AppItem -> app.name }.thenBy { it.packageName })
+        return gson.toJson(installed)
+    }
+
+    private fun appIcon(packageName: String): ByteArray? {
+        val drawable = packageManager.getApplicationIcon(packageName)
+        val size = 96
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        try {
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(Canvas(bitmap))
+            val output = ByteArrayOutputStream()
+            return if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) output.toByteArray() else null
+        } finally {
+            bitmap.recycle()
         }
     }
 }

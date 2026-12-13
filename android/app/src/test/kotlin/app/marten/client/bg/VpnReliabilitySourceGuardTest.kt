@@ -1989,8 +1989,11 @@ class VpnReliabilitySourceGuardTest {
                 openTun.contains("val optionExcludePackages = options.excludePackage") &&
                 openTun.contains("val appRoutingPlan = resolveVpnAppRoutingPlan(") &&
                 openTun.contains("ownPackageName = packageName") &&
-                openTun.contains("perAppProxyMode = Settings.perAppProxyMode") &&
-                openTun.contains("perAppProxyPackages = Settings.perAppProxyList"),
+                openTun.contains("val (perAppMode, perAppPackages) = Settings.perAppProxySelection()") &&
+                openTun.contains("perAppProxyMode = perAppMode") &&
+                openTun.contains("perAppProxyPackages = perAppPackages") &&
+                !openTun.contains("Settings.perAppProxyMode") &&
+                !openTun.contains("Settings.perAppProxyList"),
         )
         assertTrue(
             "only the resolved IncludeOnly and Exclude branches may apply Android app routing",

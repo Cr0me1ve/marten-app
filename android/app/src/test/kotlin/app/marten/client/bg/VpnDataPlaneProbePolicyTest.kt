@@ -9,81 +9,86 @@ import org.junit.Test
 class VpnDataPlaneProbePolicyTest {
     @Test
     fun `probe runs for startup degraded or missing proof`() {
-        assertTrue(shouldProbe(forced = true, degraded = false, lastProofMs = 1L))
-        assertTrue(shouldProbe(forced = false, degraded = true, lastProofMs = 1L))
-        assertTrue(shouldProbe(forced = false, degraded = false, lastProofMs = 0L))
+        val cases = listOf(
+            ProbeCase("explicit startup request", forced = true, degraded = false, lastProofMs = 1L, nowMs = 1L, expected = true),
+            ProbeCase("degraded route", forced = false, degraded = true, lastProofMs = 1L, nowMs = 1L, expected = true),
+            ProbeCase("no prior proof", forced = false, degraded = false, lastProofMs = 0L, nowMs = 1L, expected = true),
+            ProbeCase("stable proof is not due", forced = false, degraded = false, lastProofMs = 1L, nowMs = 1L, expected = false),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                shouldProbe(
+                    forced = case.forced,
+                    degraded = case.degraded,
+                    lastProofMs = case.lastProofMs,
+                    nowMs = case.nowMs,
+                ),
+            )
+        }
     }
 
     @Test
     fun `only the first stable periodic proof failure preserves the verified route`() {
-        assertTrue(
-            shouldPreserveVerifiedRouteAfterTransientProbeFailure(
-                platformStarted = true,
-                routeAlreadyDegraded = false,
-                priorFailedChecks = 0,
-                currentProofAvailable = true,
-                tunHealthy = true,
-                tunTrafficAdvanced = true,
-            ),
+        val cases = listOf(
+            PreserveProofCase("first transient failure with current healthy traffic", true, false, 0, true, true, true, true),
+            PreserveProofCase("repeated failure is an escalation candidate", true, false, 1, true, true, true, false),
+            PreserveProofCase("already degraded route cannot reuse old proof", true, true, 0, true, true, true, false),
+            PreserveProofCase("startup has no established route to preserve", false, false, 0, true, true, true, false),
+            PreserveProofCase("missing current proof fails closed", true, false, 0, false, true, true, false),
+            PreserveProofCase("unhealthy TUN fails closed", true, false, 0, true, false, true, false),
+            PreserveProofCase("idle TUN traffic fails closed", true, false, 0, true, true, false, false),
         )
-
-        assertFalse(
-            "a repeated failed watchdog check is an escalation candidate, not a retained-route sample",
-            shouldPreserveVerifiedRouteAfterTransientProbeFailure(
-                platformStarted = true,
-                routeAlreadyDegraded = false,
-                priorFailedChecks = 1,
-                currentProofAvailable = true,
-                tunHealthy = true,
-                tunTrafficAdvanced = true,
-            ),
-        )
-        assertFalse(
-            "an already degraded route must not retain an older proof",
-            shouldPreserveVerifiedRouteAfterTransientProbeFailure(
-                platformStarted = true,
-                routeAlreadyDegraded = true,
-                priorFailedChecks = 0,
-                currentProofAvailable = true,
-                tunHealthy = true,
-                tunTrafficAdvanced = true,
-            ),
-        )
-        assertFalse(
-            "startup has no established user-visible route to preserve",
-            shouldPreserveVerifiedRouteAfterTransientProbeFailure(
-                platformStarted = false,
-                routeAlreadyDegraded = false,
-                priorFailedChecks = 0,
-                currentProofAvailable = true,
-                tunHealthy = true,
-                tunTrafficAdvanced = true,
-            ),
-        )
-        assertFalse(
-            "missing proof, unhealthy TUN, or idle TUN traffic remain fail-closed",
-            shouldPreserveVerifiedRouteAfterTransientProbeFailure(true, false, 0, false, true, true) ||
-                shouldPreserveVerifiedRouteAfterTransientProbeFailure(true, false, 0, true, false, true) ||
-                shouldPreserveVerifiedRouteAfterTransientProbeFailure(true, false, 0, true, true, false),
-        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                shouldPreserveVerifiedRouteAfterTransientProbeFailure(
+                    platformStarted = case.platformStarted,
+                    routeAlreadyDegraded = case.routeAlreadyDegraded,
+                    priorFailedChecks = case.priorFailedChecks,
+                    currentProofAvailable = case.currentProofAvailable,
+                    tunHealthy = case.tunHealthy,
+                    tunTrafficAdvanced = case.tunTrafficAdvanced,
+                ),
+            )
+        }
     }
 
     @Test
     fun `recovery status publishes immediately for hard failures but otherwise waits for confirmation`() {
-        assertFalse(shouldPublishRouteRecoveryStatus(failedChecks = 1, recoveryThreshold = 2, hardFailure = false))
-        assertTrue(shouldPublishRouteRecoveryStatus(failedChecks = 2, recoveryThreshold = 2, hardFailure = false))
-        assertTrue(shouldPublishRouteRecoveryStatus(failedChecks = 1, recoveryThreshold = 3, hardFailure = true))
+        val cases = listOf(
+            RecoveryStatusCase("below threshold", 1, 2, false, false),
+            RecoveryStatusCase("at threshold", 2, 2, false, true),
+            RecoveryStatusCase("hard failure bypasses threshold", 1, 3, true, true),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                shouldPublishRouteRecoveryStatus(case.failedChecks, case.recoveryThreshold, case.hardFailure),
+            )
+        }
     }
 
     @Test
     fun `VPN route probe attempts prefer 4 seconds for direct route and 30 seconds for TURNcoat`() {
-        assertEquals(STANDARD_VPN_DATA_PLANE_ATTEMPT_TIMEOUT_MS, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = false))
-        assertEquals(TURNCOAT_VPN_DATA_PLANE_ATTEMPT_TIMEOUT_MS, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = true))
-
-        assertEquals(3_000L, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = false, remainingBudgetMs = 3_000L));
-        assertEquals(3_000L, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = true, remainingBudgetMs = 3_000L));
-        assertEquals(1L, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = false, remainingBudgetMs = 1L));
-        assertEquals(1L, vpnDataPlaneAttemptTimeoutMs(turncoatRoute = true, remainingBudgetMs = 0L));
+        val cases = listOf(
+            ProbeTimeoutCase("direct route uses its standard deadline", turncoat = false, budgetMs = Long.MAX_VALUE, expectedMs = STANDARD_VPN_DATA_PLANE_ATTEMPT_TIMEOUT_MS),
+            ProbeTimeoutCase("TURNcoat uses its standard deadline", turncoat = true, budgetMs = Long.MAX_VALUE, expectedMs = TURNCOAT_VPN_DATA_PLANE_ATTEMPT_TIMEOUT_MS),
+            ProbeTimeoutCase("direct route is clipped to remaining startup budget", turncoat = false, budgetMs = 3_000L, expectedMs = 3_000L),
+            ProbeTimeoutCase("TURNcoat is clipped to the same remaining budget", turncoat = true, budgetMs = 3_000L, expectedMs = 3_000L),
+            ProbeTimeoutCase("positive subsecond budget stays positive", turncoat = false, budgetMs = 1L, expectedMs = 1L),
+            ProbeTimeoutCase("zero budget retains the minimum attempt", turncoat = true, budgetMs = 0L, expectedMs = 1L),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedMs,
+                vpnDataPlaneAttemptTimeoutMs(case.turncoat, remainingBudgetMs = case.budgetMs),
+            )
+        }
     }
 
     @Test
@@ -137,9 +142,9 @@ class VpnDataPlaneProbePolicyTest {
     }
 
     @Test
-    fun `clock rollback cannot force a stable or traffic-triggered probe`() {
-        assertFalse(shouldProbe(lastProofMs = 10_000L, nowMs = 9_999L))
-        assertFalse(shouldProbe(lastProofMs = 10_000L, nowMs = 9_999L))
+    fun `clock rollback cannot force a stable proof`() {
+        assertFalse("wall-clock rollback must not make an interactive proof due", shouldProbe(deviceInteractive = true, lastProofMs = 10_000L, nowMs = 9_999L))
+        assertFalse("wall-clock rollback must not make a screen-off proof due", shouldProbe(deviceInteractive = false, lastProofMs = 10_000L, nowMs = 9_999L))
     }
 
     @Test
@@ -298,6 +303,42 @@ class VpnDataPlaneProbePolicyTest {
     }
 
     @Test
+    fun `health proof failure and staleness preserve the synchronized network generation`() {
+        val source = sourceFile("BoxService.kt")
+        val healthCheck = functionBody(source, "checkVpnDataPlaneRoute")
+        val invalidateProof = functionBody(source, "invalidateVpnDataPlaneProof")
+        val currentProof = functionBody(source, "currentVpnDataPlaneProof")
+        val recordProof = functionBody(source, "recordVpnDataPlaneProof")
+
+        assertTrue(
+            "stale health proof observations must use proof-only invalidation",
+            healthCheck.contains("invalidateVpnDataPlaneProof(\"stale probe generation\")"),
+        )
+        assertTrue(
+            "failed VPN data-plane requests must use proof-only invalidation",
+            healthCheck.contains("invalidateVpnDataPlaneProof(result.summary)"),
+        )
+        assertFalse(
+            "invalidating a health proof must not retire the synchronized native network epoch",
+            invalidateProof.contains("synchronizedNetworkGeneration"),
+        )
+
+        assertTrue("cached proof must still match the exact start session", currentProof.contains("it.startGeneration == generation"))
+        assertTrue("cached proof must still match the current network generation", currentProof.contains("it.networkGeneration == networkGeneration"))
+        assertTrue("cached proof must still require the completed network synchronization", currentProof.contains("synchronizedNetworkGeneration == networkGeneration"))
+        assertTrue("cached proof must still match the current TUN generation", currentProof.contains("it.tunGeneration == tunGeneration"))
+        assertTrue("cached proof must still match the exact current Android VPN Network", currentProof.contains("it.vpnNetworkHandle == currentVpnNetworkHandle"))
+        assertTrue(
+            "cached proof must still be scoped to the current Binder-backed service owner",
+            currentProof.contains("DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) == networkGeneration"),
+        )
+        assertTrue("proof publication must still reject a replaced exact start session", recordProof.contains("proofStartGeneration != startGeneration"))
+        assertTrue("proof publication must still reject a replaced network epoch", recordProof.contains("proofNetworkGeneration != networkGeneration"))
+        assertTrue("proof publication must still reject a replaced TUN generation", recordProof.contains("proofTunGeneration != tunGeneration"))
+        assertTrue("proof publication must still reject a replaced exact Android VPN Network", recordProof.contains("proofVpnNetworkHandle != currentVpnNetworkHandle"))
+    }
+
+    @Test
     fun `Flutter acknowledgement uses the bounded native TURNcoat retry gate`() {
         val source = sourceFile("BoxService.kt")
         val acknowledgement = functionBody(source, "acknowledgeVerifiedRouteFromFlutter")
@@ -444,6 +485,7 @@ class VpnDataPlaneProbePolicyTest {
         val recoverRoute = functionBody(source, "recoverRoute")
         val recoverNetworkRoute = functionBody(source, "recoverNetworkRoute")
         val underlyingNetwork = functionBody(source, "onUnderlyingNetworkObserved")
+        val synchronize = functionBody(source, "synchronizeNetworkTransition(")
 
         assertTrue(
             "TURNcoat watchdog recovery must request the stronger reset only for TURNcoat configs",
@@ -457,14 +499,22 @@ class VpnDataPlaneProbePolicyTest {
                 "val forceTurncoatCarrier = forceTurncoatCarrierRetirement && !forcedTurncoatRetirementAttempted",
             ),
         )
-        val forceCall = recoverNetworkRoute.indexOf("Mobile.resetNetworkForRouteRecovery()")
-        val ordinaryCall = recoverNetworkRoute.indexOf("Mobile.resetNetwork()")
+        val transitionCall = recoverNetworkRoute.indexOf("synchronizeNetworkTransition(generation, forceTurncoatCarrier)")
         val consumeForcedAttempt = recoverNetworkRoute.indexOf("forcedTurncoatRetirementAttempted = true")
-        assertTrue("forced first attempt must call the route-recovery native API", forceCall >= 0)
-        assertTrue("subsequent attempts must retain the normal network reset API", ordinaryCall > forceCall)
+        assertTrue("forced and ordinary recovery must use the same epoch synchronization barrier", transitionCall >= 0)
         assertTrue(
-            "the forced reset must be consumed before the native call, even when that call partially fails",
-            consumeForcedAttempt >= 0 && consumeForcedAttempt < forceCall,
+            "ordinary proof retries must reuse the completed epoch instead of resetting network transports again",
+            synchronize.contains("if (!forceRouteRecovery && synchronizedNetworkGeneration == generation) return@withLock true"),
+        )
+        assertTrue(
+            "the epoch barrier must pass the first-retry force decision to native recovery exactly once",
+            synchronize.contains("Mobile.synchronizeNetwork(generation, forceRouteRecovery, isCurrent = ::current)") &&
+                synchronize.contains("isCurrent = ::current") &&
+                synchronize.contains("if (!completed || !current())"),
+        )
+        assertTrue(
+            "a forced retirement is consumed only after the shared native transition completes",
+            consumeForcedAttempt > transitionCall && recoverNetworkRoute.indexOf("if (resetResult.isFailure)") < consumeForcedAttempt,
         )
         assertTrue(
             "underlying-network changes must not force carrier retirement before their normal probe-and-keep reset",
@@ -493,16 +543,27 @@ class VpnDataPlaneProbePolicyTest {
         )
 
         val resetFailed = recoverNetworkRoute.indexOf("if (resetResult.isFailure)")
-        val networkResetCore = recoverNetworkRoute.indexOf("Mobile.resetNetworkForRouteRecovery()")
-        val normalReset = recoverNetworkRoute.indexOf("Mobile.resetNetwork()")
-        val resetFailureCoreRecovery = recoverNetworkRoute.indexOf(
-            "requestCoreRecovery(\"native \$resetKind failed during \$reason\")",
+        val networkTransition = recoverNetworkRoute.indexOf(
+            "synchronizeNetworkTransition(generation, forceTurncoatCarrier)",
         )
-        assertTrue("forced TURNcoat path still requires a forced native reset", networkResetCore >= 0)
-        assertTrue("non-forced reset still remains the in-place route recovery baseline", normalReset >= 0)
+        val resetFailureCoreRecovery = recoverNetworkRoute.indexOf(
+            "requestCoreRecovery(\"native \$resetKind failed during \$reason\"",
+            resetFailed,
+        )
+        val resetFailureRequestEnd = recoverNetworkRoute.indexOf(")", resetFailureCoreRecovery)
+        val resetFailureRequest = if (resetFailureCoreRecovery >= 0 && resetFailureRequestEnd > resetFailureCoreRecovery) {
+            recoverNetworkRoute.substring(resetFailureCoreRecovery, resetFailureRequestEnd + 1)
+        } else ""
+        assertTrue("forced TURNcoat recovery still uses the native epoch barrier", networkTransition >= 0)
         assertTrue(
-            "route reset failures must still escape to core recovery when recovery cannot be fixed in-place",
-            resetFailureCoreRecovery > resetFailed,
+            "non-forced route updates keep the same in-place transition path with force disabled",
+            recoverNetworkRoute.contains("val forceTurncoatCarrier = forceTurncoatCarrierRetirement && !forcedTurncoatRetirementAttempted") &&
+                recoverNetworkRoute.contains("synchronizeNetworkTransition(generation, forceTurncoatCarrier)"),
+        )
+        assertTrue(
+            "route transition failures must still escape to core recovery when recovery cannot be fixed in-place",
+            resetFailureCoreRecovery > resetFailed &&
+                resetFailureRequest.contains("expectedNetworkGeneration = generation"),
         )
 
         val resultEscalation = recoverNetworkRoute.indexOf(
@@ -510,8 +571,10 @@ class VpnDataPlaneProbePolicyTest {
         )
         val fallbackCoreRecovery = recoverNetworkRoute.indexOf("requestCoreRecovery(", resultEscalation)
         assertTrue(
-            "bounded network-route attempts must still escalate into core/TUN recovery",
-            resultEscalation >= 0 && fallbackCoreRecovery > resultEscalation,
+            "bounded network-route attempts must still escalate into core/TUN recovery for the same still-current physical epoch",
+            resultEscalation >= 0 && fallbackCoreRecovery > resultEscalation &&
+                recoverNetworkRoute.substring(fallbackCoreRecovery, recoverNetworkRoute.indexOf(")", fallbackCoreRecovery) + 1)
+                    .contains("expectedNetworkGeneration = generation"),
         )
     }
 
@@ -544,6 +607,41 @@ class VpnDataPlaneProbePolicyTest {
         deviceInteractive = deviceInteractive,
         lastProofElapsedRealtimeMs = lastProofMs,
         nowElapsedRealtimeMs = nowMs,
+    )
+
+    private data class ProbeCase(
+        val name: String,
+        val forced: Boolean,
+        val degraded: Boolean,
+        val lastProofMs: Long,
+        val nowMs: Long,
+        val expected: Boolean,
+    )
+
+    private data class PreserveProofCase(
+        val name: String,
+        val platformStarted: Boolean,
+        val routeAlreadyDegraded: Boolean,
+        val priorFailedChecks: Int,
+        val currentProofAvailable: Boolean,
+        val tunHealthy: Boolean,
+        val tunTrafficAdvanced: Boolean,
+        val expected: Boolean,
+    )
+
+    private data class RecoveryStatusCase(
+        val name: String,
+        val failedChecks: Int,
+        val recoveryThreshold: Int,
+        val hardFailure: Boolean,
+        val expected: Boolean,
+    )
+
+    private data class ProbeTimeoutCase(
+        val name: String,
+        val turncoat: Boolean,
+        val budgetMs: Long,
+        val expectedMs: Long,
     )
 
     private fun sourceFile(name: String): String {

@@ -27,7 +27,7 @@ abstract interface class AutoSelectionRepository {
 class AutoSelectionRepositoryImpl with AppLogger implements AutoSelectionRepository {
   AutoSelectionRepositoryImpl({required Ref ref}) : _ref = ref;
   final Ref _ref;
-  static const _baseUrl = 'https://raw.githubusercontent.com/Cr0me1ve/Android-GFW-Apps/refs/heads/master/';
+  static const _baseUrl = String.fromEnvironment('MARTEN_APP_CATALOG_URL');
 
   @override
   Future<(Set<String>?, AutoSelectionResult)> getByAppProxyMode({AppProxyMode? mode, Region? region}) async =>
@@ -42,8 +42,12 @@ class AutoSelectionRepositoryImpl with AppLogger implements AutoSelectionReposit
       await _makeRequest(mode: AppProxyMode.include, region: region ?? _getRegion());
 
   Future<(Set<String>?, AutoSelectionResult)> _makeRequest({required AppProxyMode mode, Region? region}) async {
+    final baseUri = Uri.tryParse(_baseUrl);
+    if (baseUri == null || baseUri.scheme != 'https' || baseUri.host.isEmpty) {
+      return (null, AutoSelectionResult.notFound);
+    }
     try {
-      final rs = await _getHttp().get(_genUrl(mode, region ?? _getRegion()));
+      final rs = await _getHttp().get(_genUrl(baseUri, mode, region ?? _getRegion()));
       if (rs.statusCode == 200) {
         return (_parseToListOfString(rs.data), AutoSelectionResult.success);
       }
@@ -63,10 +67,15 @@ class AutoSelectionRepositoryImpl with AppLogger implements AutoSelectionReposit
     }
   }
 
-  String _genUrl(AppProxyMode mode, Region region) => switch (mode) {
-    AppProxyMode.include => '${_baseUrl}proxy_${region.name}',
-    AppProxyMode.exclude => '${_baseUrl}direct_${region.name}',
-  };
+  String _genUrl(Uri baseUri, AppProxyMode mode, Region region) {
+    final path = switch (mode) {
+      AppProxyMode.include => 'proxy_${region.name}',
+      AppProxyMode.exclude => 'direct_${region.name}',
+    };
+    return baseUri
+        .replace(pathSegments: [...baseUri.pathSegments.where((segment) => segment.isNotEmpty), path])
+        .toString();
+  }
 
   Set<String> _parseToListOfString(dynamic data) =>
       data.toString().split('\n').map((e) => e.trim()).where((element) => element.isNotEmpty).toSet();

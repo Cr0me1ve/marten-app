@@ -1,12 +1,16 @@
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/model/failures.dart';
+import 'package:marten/martencore/core_operation_cancellation.dart';
 
 part 'proxy_failure.freezed.dart';
 
 @freezed
 sealed class ProxyFailure with _$ProxyFailure, Failure {
   const ProxyFailure._();
+
+  bool get isCancellation =>
+      this is ProxyUnexpectedFailure && (this as ProxyUnexpectedFailure).error == coreOperationCancelledMessage;
 
   @With<UnexpectedFailure>()
   const factory ProxyFailure.unexpected([Object? error, StackTrace? stackTrace]) = ProxyUnexpectedFailure;

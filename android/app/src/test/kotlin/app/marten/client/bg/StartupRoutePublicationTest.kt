@@ -79,6 +79,34 @@ class StartupRoutePublicationTest {
     }
 
     @Test
+    fun `owner invalidated during proof verification cannot publish afterward`() = runBlocking {
+        var current = true
+        var verifications = 0
+        var publications = 0
+
+        val published = awaitStartupRoutePublication(
+            deadlineElapsedMs = 10_000L,
+            now = { 1_000L },
+            isCurrent = { current },
+            recoveryActive = { false },
+            hasCurrentProof = { false },
+            verify = {
+                verifications++
+                current = false
+                true
+            },
+            publish = {
+                publications++
+                StartupRoutePublicationResult.STARTED
+            },
+        )
+
+        assertFalse("an owner retired while awaiting proof must not publish", published)
+        assertEquals(1, verifications)
+        assertEquals("the post-verification owner check must precede route publication", 0, publications)
+    }
+
+    @Test
     fun `failed native proof is not retried inside publication helper`() = runBlocking {
         var verifications = 0
         var publications = 0
@@ -127,7 +155,11 @@ class StartupRoutePublicationTest {
 
         assertFalse(published)
         assertEquals(1, publications)
-        assertEquals("health failure with a still-valid proof must stay with the normal recovery owner", 0, verifications)
+        assertEquals(
+            "health failure with a still-valid proof must stay with the normal recovery owner",
+            0,
+            verifications,
+        )
     }
 
     @Test
@@ -188,7 +220,11 @@ class StartupRoutePublicationTest {
         assertFalse(published)
         assertEquals("publication retries are bounded", 3, publications)
         assertEquals("every retry needs a new proof", 3, verifications)
-        assertEquals("remaining time is passed through without resetting the operation deadline", listOf(1_000L, 800L, 500L), budgets)
+        assertEquals(
+            "remaining time is passed through without resetting the operation deadline",
+            listOf(1_000L, 800L, 500L),
+            budgets,
+        )
     }
 
     @Test
@@ -251,6 +287,9 @@ class StartupRoutePublicationTest {
         )
 
         assertFalse(published)
-        assertTrue("the shared deadline must cancel the verifier instead of allowing it to outlive acknowledgement", verifierCancelled.isCompleted)
+        assertTrue(
+            "the shared deadline must cancel the verifier instead of allowing it to outlive acknowledgement",
+            verifierCancelled.isCompleted,
+        )
     }
 }

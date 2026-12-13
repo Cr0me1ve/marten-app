@@ -77,9 +77,9 @@ interface PlatformInterfaceWrapper : PlatformInterface {
                 InetSocketAddress(destinationAddress, destinationPort),
             )
         } catch (e: Exception) {
-            Log.e("PlatformInterface", "getConnectionOwnerUid", e)
-            e.printStackTrace(System.err)
-            throw e
+            // Socket tuples are private; failed attribution is a deny verdict,
+            // never a raw exception/endpoint log for every rejected packet.
+            return Process.INVALID_UID
         }
     }
 

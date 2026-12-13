@@ -6,54 +6,62 @@ import 'package:marten/core/localization/translations.dart';
 import 'package:marten/features/profile/model/profile_failure.dart';
 
 void main() {
-  test('presentProfileUpdateError uses deviceLimit message without action prefix in ru/en', () async {
-    final tEn = await AppLocale.en.build();
-    final tRu = await AppLocale.ru.build();
+  late TranslationsEn english;
+  late TranslationsEn russian;
 
-    final enResult = presentProfileUpdateError(tEn, const ProfileFailure.deviceLimit(), action: 'Update profile');
-    final ruResult = presentProfileUpdateError(tRu, const ProfileFailure.deviceLimit(), action: 'Обновить подписку');
-
-    expect(enResult, 'The device limit for this subscription has been reached');
-    expect(ruResult, 'Достигнут лимит устройств для этой подписки');
+  setUpAll(() async {
+    english = await AppLocale.en.build();
+    russian = await AppLocale.ru.build();
   });
 
-  test('presentProfileUpdateError keeps action prefix for non-deviceLimit profile failures', () async {
-    final tEn = await AppLocale.en.build();
-    final tRu = await AppLocale.ru.build();
+  group('presentProfileUpdateError', () {
+    test('device-limit copy replaces the generic action in English and Russian', () {
+      expect(
+        presentProfileUpdateError(english, const ProfileFailure.deviceLimit(), action: 'Update profile'),
+        'The device limit for this subscription has been reached',
+      );
+      expect(
+        presentProfileUpdateError(russian, const ProfileFailure.deviceLimit(), action: 'Обновить подписку'),
+        'Достигнут лимит устройств для этой подписки',
+      );
+    });
 
-    final enResult = presentProfileUpdateError(tEn, const ProfileFailure.notFound(), action: 'Retry');
-    final ruResult = presentProfileUpdateError(tRu, const ProfileFailure.notFound(), action: 'Повторить');
-
-    expect(enResult, 'Retry: Profile not found');
-    expect(ruResult, 'Повторить: Профиль не найден');
+    test('ordinary profile errors keep the caller action and localized failure', () {
+      expect(
+        presentProfileUpdateError(english, const ProfileFailure.notFound(), action: 'Retry'),
+        'Retry: Profile not found',
+      );
+      expect(
+        presentProfileUpdateError(russian, const ProfileFailure.notFound(), action: 'Повторить'),
+        'Повторить: Профиль не найден',
+      );
+    });
   });
 
-  test('deviceLimit translation exists and is not missing fallback for all locales', () async {
+  test('every shipped locale has nonempty device-limit copy', () async {
     final projectRoot = Directory.current.path;
-    final enFile = File('$projectRoot/assets/translations/en.i18n.json');
-    final enContent = jsonDecode(await enFile.readAsString()) as Map<String, dynamic>;
-    final enType = (enContent['errors'] as Map<String, dynamic>)['profiles'] as Map<String, dynamic>;
-    final enDeviceLimit = enType['deviceLimit'] as String?;
-    expect(enDeviceLimit, isNotEmpty);
+    final englishFile = File('$projectRoot/assets/translations/en.i18n.json');
+    final englishJson = jsonDecode(await englishFile.readAsString()) as Map<String, dynamic>;
+    final englishProfiles = (englishJson['errors'] as Map<String, dynamic>)['profiles'] as Map<String, dynamic>;
+    final englishDeviceLimit = englishProfiles['deviceLimit'] as String?;
 
-    final translationsDir = Directory('$projectRoot/assets/translations');
-    final files = translationsDir
+    expect(englishDeviceLimit, isNotEmpty);
+
+    final translationFiles = Directory('$projectRoot/assets/translations')
         .listSync()
         .whereType<File>()
-        .where(
-          (file) =>
-              file.path.endsWith('.i18n.json') &&
-              file.uri.pathSegments.isNotEmpty &&
-              file.uri.pathSegments.last != 'en.i18n.json',
-        )
+        .where((file) => file.path.endsWith('.i18n.json') && !file.path.endsWith('/en.i18n.json'))
         .toList();
 
-    for (final file in files) {
-      final content = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-      final type = ((content['errors'] as Map<String, dynamic>)['profiles'] as Map<String, dynamic>)['deviceLimit'];
-      expect(type, isA<String>(), reason: file.path);
-      expect(type, isNotEmpty, reason: file.path);
-      expect(type, isNot(equals(enDeviceLimit)), reason: file.path);
+    expect(translationFiles, isNotEmpty, reason: 'the English default must have translated locale siblings');
+    for (final file in translationFiles) {
+      final translations = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final profiles = (translations['errors'] as Map<String, dynamic>)['profiles'] as Map<String, dynamic>;
+      final deviceLimit = profiles['deviceLimit'];
+
+      expect(deviceLimit, isA<String>(), reason: file.path);
+      expect((deviceLimit as String).trim(), isNotEmpty, reason: file.path);
+      expect(deviceLimit, isNot(englishDeviceLimit), reason: file.path);
     }
   });
 }

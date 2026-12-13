@@ -633,6 +633,35 @@ internal object ServiceLifecycleOwnership {
             flutterRestartLeaseSessionEpoch == terminalSessionEpoch
     }
 
+    fun runIfFlutterRestartCurrent(ownerToken: Long, token: Long, action: () -> Unit): Boolean =
+        synchronized(operationLock) {
+            if (!isCurrent(ownerToken) || !isFlutterRestartLeaseCurrent(token)) return@synchronized false
+            action()
+            true
+        }
+
+    /** Atomically moves the exact accepted intent from Flutter to native recovery. */
+    fun transferFlutterRestartToNativeRecovery(
+        ownerToken: Long,
+        token: Long,
+        commit: () -> Unit,
+    ): Boolean = synchronized(operationLock) {
+        if (
+            !isCurrent(ownerToken) || !isFlutterRestartLeaseCurrent(token) ||
+            nativeRecoveryOwnerToken != null
+        ) return@synchronized false
+        commit()
+        flutterRestartLeaseToken = null
+        flutterRestartLeaseStartedAtNanos = 0L
+        nativeRecoveryOwnerToken = ownerToken
+        signalOperationChangedLocked()
+        true
+    }
+
+    fun ownsNativeRecovery(ownerToken: Long): Boolean = synchronized(operationLock) {
+        isCurrent(ownerToken) && !terminalStopActive && nativeRecoveryOwnerToken == ownerToken
+    }
+
     /**
      * Reserves a native Connect command without clearing the durable Stop
      * tombstone. The lease is created while the native handoff lock is held;

@@ -72,23 +72,36 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     override fun onCreate() {
         super.onCreate()
         NativeCrashDiagnostics.logPhase("vpn_service", "on_create_start")
-        // Android attaches the Service base Context before onCreate, but only
-        // after invoking the Kotlin constructor. BoxService owns components
-        // that resolve application-scoped Android services, so construct it at
-        // the first lifecycle point where that Context is guaranteed usable.
-        service = BoxService(this, this)
         NativeCrashDiagnostics.logPhase("vpn_service", "on_create_complete")
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) =
-        service.onStartCommand(intent, flags)
+    private fun getOrCreateService(): BoxService {
+        if (!::service.isInitialized) service = BoxService(this, this)
+        return service
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // A passive bind must not start foreground presentation. An actual
+        // started command, including one later rejected as stale, must fulfil
+        // Android's deadline before constructing the lifecycle owner.
+        if (::service.isInitialized) service.ensureForegroundForCommand() else ServiceNotification.promote(this)
+        return try {
+            getOrCreateService().onStartCommand(intent, flags)
+        } catch (error: Throwable) {
+            if (!::service.isInitialized) {
+                ServiceNotification.clearBootstrap(this)
+                stopSelf()
+            }
+            throw error
+        }
+    }
 
     override fun onBind(intent: Intent): IBinder {
         val binder = super.onBind(intent)
         if (binder != null) {
             return binder
         }
-        return service.onBind(intent)
+        return getOrCreateService().onBind(intent)
     }
 
     override fun onDestroy() {
@@ -96,6 +109,8 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
         try {
             if (::service.isInitialized) {
                 service.onDestroy()
+            } else {
+                ServiceNotification.clearBootstrap(this)
             }
         } finally {
             super.onDestroy()
@@ -113,7 +128,12 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 
     override fun onRevoke() {
         Log.w(TAG, "Android revoked Marten VPN service")
-        service.onRevoke()
+        if (::service.isInitialized) {
+            service.onRevoke()
+        } else {
+            ServiceNotification.clearBootstrap(this)
+            stopSelf()
+        }
         // VpnService's default implementation calls stopSelf() immediately.
         // BoxService owns an ordered core/TUN cleanup and calls stopSelf() only
         // after that cleanup finishes; racing it here can preserve stale user
@@ -781,10 +801,11 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 
         val optionIncludePackages = options.includePackage
         val optionExcludePackages = options.excludePackage
+        val (perAppMode, perAppPackages) = Settings.perAppProxySelection()
         val appRoutingPlan = resolveVpnAppRoutingPlan(
             ownPackageName = packageName,
-            perAppProxyMode = Settings.perAppProxyMode,
-            perAppProxyPackages = Settings.perAppProxyList,
+            perAppProxyMode = perAppMode,
+            perAppProxyPackages = perAppPackages,
             optionIncludePackages = optionIncludePackages,
             optionExcludePackages = optionExcludePackages,
         )

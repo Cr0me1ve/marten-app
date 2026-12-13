@@ -28,7 +28,7 @@ void main() {
       logs.add(pb.LogMessage(message: message));
       core.runtimeLogBuffer = List.of(logs);
       core.runtimeLogController.add(List.unmodifiable(logs));
-      await Future<void>.delayed(Duration.zero);
+      await Future<void>.value();
     }
 
     test('replays a REQUIRED received while disarmed when armed', () async {
@@ -131,12 +131,38 @@ void main() {
       // letting a stale route re-open CAPTCHA on the replacement lifecycle.
       notifier.reset();
       core.runtimeLogController.add(List.unmodifiable(logs));
-      await Future<void>.delayed(Duration.zero);
+      await Future<void>.value();
       notifier.arm(enabled: true);
       expect(container.read(captchaNotifierProvider), isNull);
 
       await emit('MARTEN_TURNCOAT_CAPTCHA url=http://localhost:8765/captcha?generation=current');
       expect(container.read(captchaNotifierProvider)?.url, contains('generation=current'));
+    });
+
+    test('unrelated remote log URLs and the bare local proxy origin do not open a challenge', () async {
+      container.read(captchaNotifierProvider.notifier).arm(enabled: true);
+
+      await emit('TLS handshake failed for https://status.example.net/check');
+      await emit('captcha proxy listening at http://localhost:8765');
+
+      expect(container.read(captchaNotifierProvider), isNull);
+
+      await emit('MARTEN_TURNCOAT_CAPTCHA url=http://localhost:8765/captcha?challenge=needed');
+      expect(container.read(captchaNotifierProvider)?.url, 'http://localhost:8765/captcha?challenge=needed');
+    });
+
+    test('disarming clears a visible challenge and drops the old log cursor', () async {
+      final notifier = container.read(captchaNotifierProvider.notifier)..arm(enabled: true);
+      await emit('MARTEN_TURNCOAT_CAPTCHA url=http://localhost:8765/captcha?generation=before-disarm revision=51');
+      expect(container.read(captchaNotifierProvider)?.revision, 51);
+
+      notifier.arm(enabled: false);
+      expect(container.read(captchaNotifierProvider), isNull);
+      await emit('MARTEN_TURNCOAT_CAPTCHA url=http://localhost:8765/captcha?generation=disarmed revision=52');
+      expect(container.read(captchaNotifierProvider), isNull);
+
+      notifier.arm(enabled: true);
+      expect(container.read(captchaNotifierProvider)?.revision, 52);
     });
   });
 }

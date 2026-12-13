@@ -39,7 +39,7 @@ public:
   // |Show| is called. Returns true if the window was created successfully.
   bool Create(const std::wstring &title, const Point &origin, const Size &size);
 
-  bool SendAppLinkToInstance(const std::wstring &title);
+  static HWND FindExistingWindow(const std::wstring &title);
 
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();

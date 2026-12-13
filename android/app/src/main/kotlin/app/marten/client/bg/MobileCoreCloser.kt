@@ -112,8 +112,9 @@ object MobileCoreCloser {
     private val closePhase = AtomicReference("idle")
 
     private val coordinator = MobileCloseCoordinator("marten-mobile-core-close") {
+        val trace = RecoveryDiagnostics.trace(app.marten.client.Application.application, component = "core_close")
         closePhase.set("cancel_start")
-        runCatching { Mobile.cancelStart() }
+        runCatching { Mobile.cancelStart(trace) }
             .onSuccess { cancelled ->
                 if (cancelled) {
                     Log.i(TAG, "cancelled in-flight Mobile.start before exact close")
@@ -131,13 +132,15 @@ object MobileCoreCloser {
                 // trapping manual Stop behind the recovery coroutine that requested
                 // it. Android keeps the full-route descriptor fail-closed until the
                 // terminal stop owner replaces and releases the platform VPN.
-                MobileCoreLifecycle.run {
-                    closePhase.set("native_close")
-                    try {
-                        Mobile.close(4L)
-                    } catch (error: Throwable) {
-                        Log.w(TAG, "Mobile.close failed on native close thread", error)
-                        throw error
+                trace.span(RecoveryTrace.Stage.CLOSE_GATE) {
+                    MobileCoreLifecycle.run {
+                        closePhase.set("native_close")
+                        try {
+                            trace.call(RecoveryTrace.Stage.CORE_CLOSE) { Mobile.close(4L, trace) }
+                        } catch (error: Throwable) {
+                            Log.w(TAG, "Mobile.close failed on native close thread", error)
+                            throw error
+                        }
                     }
                 }
             }

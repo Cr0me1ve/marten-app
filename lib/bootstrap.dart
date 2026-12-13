@@ -23,11 +23,11 @@ import 'package:marten/core/network/strict_vpn_egress_gate.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/preferences/preferences_migration.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/core/utils/ui_idle_gate.dart';
 import 'package:marten/features/app/widget/app.dart';
 import 'package:marten/features/auto_start/notifier/auto_start_notifier.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
-
 import 'package:marten/features/log/data/log_data_providers.dart';
 import 'package:marten/features/profile/notifier/background_profiles_update.dart';
 import 'package:marten/features/profile/notifier/subscription_push_refresh.dart';
@@ -124,7 +124,11 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env) async
   });
 
   final debug = container.read(debugModeNotifierProvider) || kDebugMode;
-  if (networkServicesAdmitted) {
+  if (PlatformUtils.isDesktop && container.read(Preferences.startedByUser)) {
+    // Process/session state is not permission to connect on a fresh launch.
+    await container.read(Preferences.startedByUser.notifier).update(false);
+  }
+  if (networkServicesAdmitted && hasSubscriptionPushConsent(container.read(sharedPreferencesProvider).requireValue)) {
     registerSubscriptionPushBackgroundHandler();
   } else {
     Logger.bootstrap.info('deferring subscription push handler until a VPN-admitted process');
@@ -189,13 +193,21 @@ Future<void> _warmUpAfterFirstFrame(
   }
 
   if (PlatformUtils.isDesktop) {
-    await _safeInit("auto start service", () => container.read(autoStartNotifierProvider.future));
+    unawaited(_safeInit("auto start service", () => container.read(autoStartNotifierProvider.future)));
   }
 
   await _safeInit("logger controller", () => LoggerController.postInit(debug));
   Logger.bootstrap.info(appInfo.format());
 
   await martenCoreWarmUp;
+  if (PlatformUtils.isDesktop && container.read(Preferences.desktopAutoConnect)) {
+    unawaited(
+      _safeInit(
+        'desktop startup connection',
+        () => container.read(connectionNotifierProvider.notifier).connectAtDesktopStartup(),
+      ),
+    );
+  }
 
   if (!kIsWeb) {
     // await _safeInit(

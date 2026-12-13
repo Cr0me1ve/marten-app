@@ -112,26 +112,27 @@ object Settings {
     val perAppProxyEnabled: Boolean
         get() = perAppProxyMode != PerAppProxyMode.OFF
 
-    val perAppProxyList: List<String>
-        get() {
-            val stringValue = if (perAppProxyMode == PerAppProxyMode.INCLUDE) {
-                preferences.getString(SettingsKey.PER_APP_PROXY_INCLUDE_LIST, "")!!
-            } else {
-                preferences.getString(SettingsKey.PER_APP_PROXY_EXCLUDE_LIST, "")!!
-            }
-            val list = if (!stringValue.startsWith(LIST_IDENTIFIER)) {
-                stringValue.split(";")
-            } else try {
-                decodeListString(stringValue.substring(LIST_IDENTIFIER.length))
-            } catch (e: java.lang.Exception) {
-                emptyList()
-            }
-            return list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    internal fun perAppProxySelection(): Pair<String, List<String>> {
+        val snapshot = preferences.all
+        val mode = snapshot[SettingsKey.PER_APP_PROXY_MODE] as? String ?: PerAppProxyMode.OFF
+        val listKey = if (mode == PerAppProxyMode.INCLUDE) {
+            SettingsKey.PER_APP_PROXY_INCLUDE_LIST
+        } else {
+            SettingsKey.PER_APP_PROXY_EXCLUDE_LIST
         }
+        val stored = snapshot[listKey] as? String ?: ""
+        val packages = if (!stored.startsWith(LIST_IDENTIFIER)) {
+            stored.split(";")
+        } else {
+            runCatching { decodeListString(stored.substring(LIST_IDENTIFIER.length)) }.getOrDefault(emptyList())
+        }
+        return mode to packages
+    }
 
     private fun decodeListString(listString: String): List<String> {
-        val stream = ObjectInputStream(ByteArrayInputStream(Base64.decode(listString, 0)))
-        return (stream.readObject() as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+        return ObjectInputStream(ByteArrayInputStream(Base64.decode(listString, 0))).use { stream ->
+            (stream.readObject() as? List<*>)?.filterIsInstance<String>() ?: emptyList()
+        }
     }
 
     var activeConfigPath: String

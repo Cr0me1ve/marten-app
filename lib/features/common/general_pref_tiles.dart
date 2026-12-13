@@ -8,6 +8,7 @@ import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/router/dialog/dialog_notifier.dart';
 import 'package:marten/core/theme/app_theme_mode.dart';
 import 'package:marten/core/theme/theme_preferences.dart';
+import 'package:marten/features/profile/notifier/subscription_push_refresh.dart';
 import 'package:marten/utils/platform_utils.dart';
 
 class LocalePrefTile extends ConsumerWidget {
@@ -59,7 +60,15 @@ class EnableAnalyticsPrefTile extends ConsumerWidget {
         SwitchListTile.adaptive(
           title: Text(t.pages.settings.general.enableAnalytics),
           subtitle: Text(t.pages.settings.general.enableAnalyticsMsg, style: Theme.of(context).textTheme.bodySmall),
-          secondary: secondary ?? const Icon(Icons.bug_report_outlined),
+          secondary:
+              secondary ??
+              IconButton(
+                tooltip: t.pages.settings.general.privacyDetails,
+                icon: const Icon(Icons.info_outline_rounded),
+                onPressed: () => ref
+                    .read(dialogNotifierProvider.notifier)
+                    .showOk(t.pages.settings.general.enableAnalytics, t.intro.diagnosticsDisclosure),
+              ),
           value: enabled,
           onChanged: change,
         );
@@ -88,6 +97,31 @@ class EnableAnalyticsPrefTile extends ConsumerWidget {
         ),
       ),
       error: (_, _) => tile(enabled: false, change: null, secondary: const Icon(Icons.error_outline_rounded)),
+    );
+  }
+}
+
+class SubscriptionPushConsentPrefTile extends ConsumerWidget {
+  const SubscriptionPushConsentPrefTile({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = ref.watch(translationsProvider).requireValue;
+    return SwitchListTile.adaptive(
+      title: Text(t.intro.pushTitle),
+      subtitle: Text(t.pages.settings.general.pushSummary, style: Theme.of(context).textTheme.bodySmall),
+      secondary: IconButton(
+        tooltip: t.pages.settings.general.privacyDetails,
+        icon: const Icon(Icons.info_outline_rounded),
+        onPressed: () => ref.read(dialogNotifierProvider.notifier).showOk(t.intro.pushTitle, t.intro.pushDisclosure),
+      ),
+      value: ref.watch(Preferences.subscriptionPushConsent),
+      onChanged: (value) async {
+        // Construct the listener before saving so an opt-out immediately
+        // cancels registration and stops handling already delivered signals.
+        ref.read(subscriptionPushRefreshServiceProvider);
+        await ref.read(Preferences.subscriptionPushConsent.notifier).update(value);
+      },
     );
   }
 }

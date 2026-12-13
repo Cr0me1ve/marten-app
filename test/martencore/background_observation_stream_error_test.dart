@@ -17,12 +17,16 @@ class _ObservationRpcService extends CoreServiceBase {
   final groupCallsEvents = StreamController<int>.broadcast();
   final activeGroupEvents = StreamController<OutboundGroupList>.broadcast();
   final groupOpened = Completer<void>();
+  final groupCancelled = Completer<void>();
   final activeGroupsOpened = Completer<void>();
   final activeGroupsCancelled = Completer<void>();
   int activeGroupsCalls = 0;
   int groupCalls = 0;
 
   _ObservationRpcService() {
+    groupEvents.onCancel = () {
+      if (!groupCancelled.isCompleted) groupCancelled.complete();
+    };
     activeGroupEvents.onCancel = () {
       if (!activeGroupsCancelled.isCompleted) activeGroupsCancelled.complete();
     };
@@ -74,9 +78,9 @@ class _ObservationEndpoint {
   }
 
   Future<void> close() async {
+    await service.close();
     await channel.terminate();
     await server.shutdown();
-    unawaited(service.close());
   }
 }
 
@@ -108,8 +112,6 @@ class _ObservationCore extends CoreInterface {
     return statusEvents.stream;
   }
 }
-
-Future<void> _settle() => Future<void>.delayed(const Duration(milliseconds: 10));
 
 void main() {
   const localShutdownErrors = [
@@ -310,14 +312,42 @@ void main() {
     });
 
     tearDown(() async {
-      unawaited(first.service.close());
-      unawaited(replacement.service.close());
       await Future.wait(subscriptions.map((subscription) => subscription.cancel())).timeout(const Duration(seconds: 2));
       await service.dispose();
       container.dispose();
       await core.statusEvents.close();
       await first.close();
       await replacement.close();
+    });
+
+    test('steady observations forward data without native polling or a temporary lifecycle observer', () async {
+      final firstValue = Completer<OutboundGroup?>();
+      final subscription = service.watchGroup().listen((value) {
+        if (!firstValue.isCompleted) firstValue.complete(value);
+      });
+      subscriptions.add(subscription);
+
+      await first.service.groupOpened.future.timeout(const Duration(seconds: 2));
+      first.service.groupEvents.add(
+        OutboundGroupList(
+          items: [
+            OutboundGroup(
+              tag: 'selector',
+              items: [OutboundInfo(tag: 'steady')],
+            ),
+          ],
+        ),
+      );
+      final value = await firstValue.future.timeout(const Duration(seconds: 2));
+
+      expect(value?.tag, 'selector');
+      expect(value?.items.single.tag, 'steady');
+      expect(core.platformStatusReadCalls, 0);
+      expect(core.statusWatchCalls, 0);
+      expect(core.statusEvents.hasListener, isFalse);
+
+      await subscription.cancel();
+      await first.service.groupCancelled.future.timeout(const Duration(seconds: 2));
     });
 
     test('watchActiveGroups reattaches a retired active client after its local stream shutdown', () async {
@@ -634,7 +664,7 @@ void main() {
             reason: 'cancelling must remove the temporary native observer',
           );
           core.statusEvents.add(const CoreStatus.starting());
-          await _settle();
+          await Future<void>.value();
         },
         (error, _) {
           zoneErrors.add(error);
@@ -677,7 +707,7 @@ void main() {
       await first.service.activeGroupsCancelled.future.timeout(const Duration(seconds: 2));
       core.bgClient = replacement.client;
       first.service.activeGroupEvents.addError(const GrpcError.cancelled('retired after cancellation'));
-      await _settle();
+      await Future<void>.value();
 
       expect(replacement.service.activeGroupsCalls, 0);
     });

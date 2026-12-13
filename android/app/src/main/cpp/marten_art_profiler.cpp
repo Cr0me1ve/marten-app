@@ -8,13 +8,12 @@
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <sstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace {
 jvmtiEnv* tooling = nullptr;
@@ -23,6 +22,9 @@ constexpr jint kDepth = 64, kMaxThreads = 512;
 using Counter = ThreadCpuCounter;
 struct CounterFile {
     int fd = -1;
+    bool schedstat = false;
+    bool seen = false;
+    Counter previous;
     ~CounterFile() { if (fd >= 0) close(fd); }
     CounterFile() = default;
     CounterFile(const CounterFile&) = delete;
@@ -32,12 +34,12 @@ struct CounterFile {
 // when their exact task disappears; no thread-exit callback touches a descriptor.
 std::unordered_map<int, CounterFile> counter_files;
 struct Cost { uint64_t flat = 0, inclusive = 0; };
-std::unordered_map<int, Counter> previous;
 std::unordered_map<jmethodID, std::string> methods;
 std::map<std::string, Cost> functions;
 std::map<std::string, uint64_t> stacks;
 uint64_t observed_us = 0, samples = 0, polls = 0, unmapped = 0, ended = 0;
 uint64_t unresolved_us = 0, dropped = 0, cpu_read_failures = 0;
+uint64_t schedstat_reads = 0, proc_stat_reads = 0;
 long hz = 100;
 std::atomic<uint64_t> thread_starts{0}, thread_exits{0};
 
@@ -51,18 +53,36 @@ void JNICALL thread_end(jvmtiEnv*, JNIEnv*, jthread) {
     thread_exits.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool read_counter(int tid, Counter& result) {
-    char path[80], buffer[2048];
-    auto& file = counter_files.try_emplace(tid).first->second;
-    if (file.fd < 0) {
-        std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
-        file.fd = open(path, O_RDONLY | O_CLOEXEC);
-    }
+bool read_counter(const CounterFile& file, Counter& result, bool first_read = false) {
     if (file.fd < 0) return false;
-    const ssize_t size = pread(file.fd, buffer, sizeof(buffer) - 1, 0);
-    if (size <= 0 || size == sizeof(buffer) - 1) return false;
+    char buffer[2048];
+    const size_t limit = file.schedstat ? 96 : sizeof(buffer) - 1;
+    const ssize_t size = pread(file.fd, buffer, limit, 0);
+    if (size <= 0 || static_cast<size_t>(size) == limit) return false;
     buffer[size] = 0;
+    if (file.schedstat) {
+        // Some kernels expose a zero placeholder when scheduler accounting
+        // is unavailable. Use stat for that task for its entire lifetime.
+        if (first_read && buffer[0] == '0' && buffer[1] == ' ') return false;
+        if (!parse_thread_schedstat(buffer, static_cast<uint64_t>(hz), result.ticks)) return false;
+        ++schedstat_reads;
+        return true;
+    }
+    ++proc_stat_reads;
     return parse_thread_cpu_counter(buffer, result);
+}
+
+bool open_counter(int tid, CounterFile& file, Counter& result) {
+    char path[80];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+    file.fd = open(path, O_RDONLY | O_CLOEXEC);
+    file.schedstat = true;
+    if (read_counter(file, result, true)) return true;
+    if (file.fd >= 0) close(file.fd);
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    file.fd = open(path, O_RDONLY | O_CLOEXEC);
+    file.schedstat = false;
+    return read_counter(file, result);
 }
 
 std::string symbol(JNIEnv* jni, jmethodID method) {
@@ -82,7 +102,7 @@ std::string symbol(JNIEnv* jni, jmethodID method) {
         value += name;
         for (char& c : value) {
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || std::string("_/$:<>()-").find(c) != std::string::npos)) c = '_';
+                  (c >= '0' && c <= '9') || std::strchr("_/$:<>()-", c))) c = '_';
         }
         if (value.size() > 240) value.resize(240);
     }
@@ -99,7 +119,6 @@ void poll(JNIEnv* jni) {
     jint count = 0;
     if (tooling->GetAllThreads(&count, &threads) != JVMTI_ERROR_NONE) { ended++; return; }
     polls++;
-    std::unordered_map<int, Counter> next;
     const int self = gettid();
     for (jint i = 0; i < count; ++i) {
         if (i >= kMaxThreads) { dropped++; jni->DeleteLocalRef(threads[i]); continue; }
@@ -109,35 +128,49 @@ void poll(JNIEnv* jni) {
         }
         const int tid = static_cast<int>(reinterpret_cast<intptr_t>(id));
         if (tid <= 0) { unmapped++; jni->DeleteLocalRef(threads[i]); continue; }
+        if (tid == self) { jni->DeleteLocalRef(threads[i]); continue; }
+        auto [entry, is_new] = counter_files.try_emplace(tid);
+        auto& file = entry->second;
         Counter current;
-        if (!read_counter(tid, current)) { cpu_read_failures++; jni->DeleteLocalRef(threads[i]); continue; }
-        next[tid] = current;
-        const auto old = previous.find(tid);
-        if (tid == self || old == previous.end() || old->second.start != current.start || current.ticks <= old->second.ticks) {
+        const bool available = is_new ? open_counter(tid, file, current) : read_counter(file, current);
+        if (!available) { cpu_read_failures++; jni->DeleteLocalRef(threads[i]); continue; }
+        file.seen = true;
+        const Counter previous = file.previous;
+        file.previous = current;
+        if (is_new || previous.start != current.start || current.ticks <= previous.ticks) {
             jni->DeleteLocalRef(threads[i]); continue;
         }
-        const uint64_t cpu_us = (current.ticks - old->second.ticks) * 1000000ULL / static_cast<uint64_t>(hz);
+        const uint64_t cpu_us = (current.ticks - previous.ticks) * 1000000ULL / static_cast<uint64_t>(hz);
         observed_us += cpu_us;
         jvmtiFrameInfo frames[kDepth];
         jint depth = 0;
         if (tooling->GetStackTrace(threads[i], 0, kDepth, frames, &depth) != JVMTI_ERROR_NONE || depth == 0) {
             unresolved_us += cpu_us; jni->DeleteLocalRef(threads[i]); continue;
         }
-        // Recheck generation after the checkpoint; never charge a reused tid.
+        // Re-read the same proc descriptor. An exited task's descriptor cannot
+        // follow a reused TID, and the next poll takes a fresh baseline.
         Counter after;
-        if (!read_counter(tid, after) || after.start != current.start) {
-            unresolved_us += cpu_us; ended++; jni->DeleteLocalRef(threads[i]); continue;
+        if (!read_counter(file, after) || after.start != current.start) {
+            file.seen = false;
+            unresolved_us += cpu_us; jni->DeleteLocalRef(threads[i]); continue;
         }
         samples++;
-        std::unordered_set<std::string> seen;
+        std::array<Cost*, kDepth> seen;
+        auto seen_end = seen.begin();
         std::string chain;
         for (jint f = 0; f < depth; ++f) {
-            const std::string name = symbol(jni, frames[f].method);
-            auto entry = functions.find(name);
-            if (entry == functions.end() && functions.size() >= kMaxFunctions) { dropped++; continue; }
-            Cost& cost = functions[name];
+            std::string name = symbol(jni, frames[f].method);
+            auto position = functions.lower_bound(name);
+            if (position == functions.end() || position->first != name) {
+                if (functions.size() >= kMaxFunctions) { dropped++; continue; }
+                position = functions.emplace_hint(position, name, Cost{});
+            }
+            Cost& cost = position->second;
             if (f == 0) cost.flat += cpu_us;
-            if (seen.emplace(name).second) cost.inclusive += cpu_us;
+            if (std::find(seen.begin(), seen_end, &cost) == seen_end) {
+                *seen_end++ = &cost;
+                cost.inclusive += cpu_us;
+            }
             if (f < 12) { if (!chain.empty()) chain += " <- "; chain += name; }
         }
         if (stacks.size() < kMaxStacks || stacks.count(chain)) stacks[chain] += cpu_us;
@@ -147,14 +180,14 @@ void poll(JNIEnv* jni) {
     }
     tooling->Deallocate(reinterpret_cast<unsigned char*>(threads));
     for (auto file = counter_files.begin(); file != counter_files.end();) {
-        if (!next.count(file->first)) file = counter_files.erase(file);
-        else ++file;
+        if (!file->second.seen) {
+            ended++;
+            file = counter_files.erase(file);
+        } else {
+            file->second.seen = false;
+            ++file;
+        }
     }
-    for (const auto& [tid, unused] : previous) {
-        (void)unused;
-        if (!next.count(tid)) ended++;
-    }
-    previous.swap(next);
 }
 
 std::string snapshot() {
@@ -166,6 +199,7 @@ std::string snapshot() {
         << " thread_starts=" << thread_starts.exchange(0, std::memory_order_relaxed)
         << " thread_exits=" << thread_exits.exchange(0, std::memory_order_relaxed) << " unmapped_thread_observations=" << unmapped
         << " ended_thread_observations=" << ended << " cpu_read_failures=" << cpu_read_failures
+        << " schedstat_reads=" << schedstat_reads << " proc_stat_reads=" << proc_stat_reads
         << " unresolved_cpu_us=" << unresolved_us << " dropped_entries=" << dropped
         << " cpu_tick_us=" << 1000000 / hz
         << " attribution=interval_cpu_weighted_stack native_unattached=unavailable\n";
@@ -175,6 +209,7 @@ std::string snapshot() {
         out << "STACK value_us=" << cost << " frames=" << chain << '\n';
     functions.clear(); stacks.clear();
     observed_us = samples = polls = unmapped = ended = unresolved_us = dropped = cpu_read_failures = 0;
+    schedstat_reads = proc_stat_reads = 0;
     return out.str();
 }
 } // namespace

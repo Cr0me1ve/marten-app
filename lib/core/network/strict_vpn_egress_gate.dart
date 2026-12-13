@@ -70,8 +70,21 @@ final class StrictVpnEgressGate implements StrictVpnEgressAdmission {
     _retirers.remove(owner);
   }
 
+  /// Retire ordinary DIRECT pools before a Windows session is admitted. New
+  /// requests use the proxy while its persistent kernel policy is armed.
+  Future<void> retireWindowsConnectionPools() async {
+    final active = List<_ActiveEgressOperation>.of(_activeOperations);
+    for (final retire in List<StrictVpnEgressRetirer>.of(_retirers.values)) {
+      await Future<void>.sync(retire);
+    }
+    for (final operation in active) {
+      if (operation.retire != null) await Future<void>.sync(operation.retire!);
+    }
+    await Future.wait(active.map((operation) => operation.completion.future));
+  }
+
   Future<T> run<T>(String operation, Future<T> Function() action, {StrictVpnEgressRetirer? retire}) async {
-    if (!_applies) return action();
+    if (!_applies) return Platform.isWindows ? _runAdmitted(action, retire: retire) : action();
     if (_sealed) {
       throw StrictVpnEgressSealedException(operation);
     }
@@ -85,7 +98,7 @@ final class StrictVpnEgressGate implements StrictVpnEgressAdmission {
   /// so a new seal either precedes this lease or drains it as an active owner.
   @override
   Future<T> runWhenAdmitted<T>(String operation, Future<T> Function() action) async {
-    if (!_applies) return action();
+    if (!_applies) return Platform.isWindows ? _runAdmitted(action) : action();
     while (_sealed) {
       final waiter = _admissionWaiter ??= Completer<void>();
       await waiter.future;

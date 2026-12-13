@@ -3,7 +3,6 @@ package app.marten.client.bg
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,28 +10,28 @@ import org.junit.Test
 class ServiceOwnedCaptchaControlPlaneTest {
     @Test
     fun `control parser accepts only exact versioned CAPTCHA messages`() {
-        val required = ServiceCaptchaControlEventParser.parse(
-            "MARTEN_TURNCOAT_CAPTCHA url=http://127.0.0.1:8765/?blank=1 revision=7",
-        ) as? ServiceCaptchaControlEvent.Required
-        assertNotNull(required)
-        assertEquals("http://127.0.0.1:8765/?blank=1", required!!.url)
-        assertEquals(7L, required.revision)
+        val validCases = listOf(
+            CaptchaMessageCase(
+                name = "required control carries exact local runner URL and revision",
+                message = "MARTEN_TURNCOAT_CAPTCHA url=http://127.0.0.1:8765/?blank=1 revision=7",
+                expected = ServiceCaptchaControlEvent.Required("http://127.0.0.1:8765/?blank=1", 7L),
+            ),
+            CaptchaMessageCase(
+                name = "completion is terminal and successful",
+                message = "MARTEN_TURNCOAT_CAPTCHA_DONE revision=8",
+                expected = ServiceCaptchaControlEvent.Terminal(failed = false, revision = 8L),
+            ),
+            CaptchaMessageCase(
+                name = "failure is terminal and marked failed",
+                message = "MARTEN_TURNCOAT_CAPTCHA_FAILED revision=9",
+                expected = ServiceCaptchaControlEvent.Terminal(failed = true, revision = 9L),
+            ),
+        )
+        validCases.forEach { case ->
+            assertEquals(case.name, case.expected, ServiceCaptchaControlEventParser.parse(case.message))
+        }
 
-        val done = ServiceCaptchaControlEventParser.parse(
-            "MARTEN_TURNCOAT_CAPTCHA_DONE revision=8",
-        ) as? ServiceCaptchaControlEvent.Terminal
-        assertNotNull(done)
-        assertFalse(done!!.failed)
-        assertEquals(8L, done.revision)
-
-        val failed = ServiceCaptchaControlEventParser.parse(
-            "MARTEN_TURNCOAT_CAPTCHA_FAILED revision=9",
-        ) as? ServiceCaptchaControlEvent.Terminal
-        assertNotNull(failed)
-        assertTrue(failed!!.failed)
-        assertEquals(9L, failed.revision)
-
-        listOf(
+        val malformedCases = listOf(
             "MARTEN_TURNCOAT_CAPTCHA url=http://127.0.0.1:8765/?blank=1",
             "MARTEN_TURNCOAT_CAPTCHA_DONE",
             "MARTEN_TURNCOAT_CAPTCHA_FAILED revision=0",
@@ -41,6 +40,7 @@ class ServiceOwnedCaptchaControlPlaneTest {
             "MARTEN_TURNCOAT_CAPTCHA url=http://127.0.0.1:8765/?blank=1 revision=7 extra=ignored",
             "INFO MARTEN_TURNCOAT_CAPTCHA_DONE revision=8",
             "MARTEN_TURNCOAT_CAPTCHA_DONE revision=8\n",
+            "MARTEN_TURNCOAT_CAPTCHA_DONE revision=1" + "x".repeat(4 * 1024),
         ).forEach { message ->
             assertNull("must reject non-control message: $message", ServiceCaptchaControlEventParser.parse(message))
         }
@@ -165,4 +165,10 @@ class ServiceOwnedCaptchaControlPlaneTest {
             assertFalse("lifecycle line leaks $forbidden: $this", contains(forbidden))
         }
     }
+
+    private data class CaptchaMessageCase(
+        val name: String,
+        val message: String,
+        val expected: ServiceCaptchaControlEvent,
+    )
 }

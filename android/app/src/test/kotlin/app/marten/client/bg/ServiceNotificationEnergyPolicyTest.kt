@@ -9,20 +9,37 @@ import org.junit.Test
 class ServiceNotificationEnergyPolicyTest {
     @Test
     fun `should stream dynamic updates only when all conditions are true`() {
-        val all = listOf(
-            shouldStreamDynamicNotificationUpdates(false, false, false) to false,
-            shouldStreamDynamicNotificationUpdates(false, false, true) to false,
-            shouldStreamDynamicNotificationUpdates(false, true, false) to false,
-            shouldStreamDynamicNotificationUpdates(false, true, true) to false,
-            shouldStreamDynamicNotificationUpdates(true, false, false) to false,
-            shouldStreamDynamicNotificationUpdates(true, false, true) to false,
-            shouldStreamDynamicNotificationUpdates(true, true, false) to false,
-            shouldStreamDynamicNotificationUpdates(true, true, true) to true,
+        val cases = listOf(
+            StreamCase("preference disabled, screen off", false, false, false, false),
+            StreamCase("preference disabled, screen on without permission", false, false, true, false),
+            StreamCase("preference disabled, permission granted", false, true, false, false),
+            StreamCase("preference disabled with all platform capabilities", false, true, true, false),
+            StreamCase("permission absent while screen is off", true, false, false, false),
+            StreamCase("permission absent while screen is on", true, false, true, false),
+            StreamCase("screen off even with permission", true, true, false, false),
+            StreamCase("all optional stream conditions enabled", true, true, true, true),
         )
 
-        all.forEach { (actual, expected) ->
-            assertEquals(expected, actual)
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                shouldStreamDynamicNotificationUpdates(case.enabled, case.permissionGranted, case.interactive),
+            )
         }
+    }
+
+    @Test
+    fun `notification permission controls only presentation updates and never blocks VPN service start`() {
+        val boxService = sourceFile("BoxService.kt")
+        val serviceNotification = sourceFile("ServiceNotification.kt")
+        val startService = functionBody(boxService, "start()")
+        val foreground = functionBody(serviceNotification, "show(")
+
+        assertTrue("connect requests must still start the VPN foreground service", startService.contains("ContextCompat.startForegroundService"))
+        assertFalse("service admission must not be gated on a notification permission result", startService.contains("checkPermission()"))
+        assertTrue("the started VPN publishes foreground status independently of notification permission", foreground.contains("service.startForeground("))
+        assertFalse("foreground VPN status must not be skipped for missing notification permission", foreground.contains("checkPermission()"))
     }
 
     @Test
@@ -204,4 +221,12 @@ class ServiceNotificationEnergyPolicyTest {
         }
         error("unterminated Kotlin block comment")
     }
+
+    private data class StreamCase(
+        val name: String,
+        val enabled: Boolean,
+        val permissionGranted: Boolean,
+        val interactive: Boolean,
+        val expected: Boolean,
+    )
 }

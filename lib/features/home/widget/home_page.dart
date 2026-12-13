@@ -8,6 +8,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/app_info/app_info_provider.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/router/bottom_sheets/bottom_sheets_notifier.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
@@ -34,20 +35,33 @@ class HomePage extends HookConsumerWidget {
       if (activeProfile == null) return;
       final outbounds = await ref.read(localOutboundsProvider.future);
       final tags = outbounds.map((outbound) => outbound.tag).toList(growable: false);
-      final remembered = ref.read(selectedProxyByProfileProvider.notifier).rememberedTagFor(activeProfile.id, tags);
+      final remembered = ref
+          .read(selectedProxyByProfileProvider.notifier)
+          .rememberedForOutbounds(activeProfile.id, outbounds, origin: routeSelectionOrigin(activeProfile));
       final tag = resolveSelectedOutboundTag(
         tags,
-        pending: ref.read(pendingProxySelectionProvider),
+        pending: ref
+            .read(pendingProxySelectionProvider.notifier)
+            .selectedForOutbounds(
+              activeProfile.id,
+              outbounds,
+              origin: routeSelectionOrigin(activeProfile),
+              revision: activeProfile.revision,
+            ),
         remembered: remembered,
       );
       if (tag == null || tag.isEmpty) return;
-      if (remembered != tag) {
-        await ref.read(selectedProxyByProfileProvider.notifier).select(activeProfile.id, tag, availableTags: tags);
+      if (remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag)) {
+        await ref
+            .read(selectedProxyByProfileProvider.notifier)
+            .selectForOutbounds(activeProfile.id, tag, outbounds, origin: routeSelectionOrigin(activeProfile));
       }
       // ConnectionRepository has already selected this outbound and completed
       // the fresh route probe before Connected is published. Do not reselect
       // and launch a duplicate post-connect probe from the widget tree.
-      ref.read(pendingProxySelectionProvider.notifier).selected = null;
+      if (!ambiguousSelectionTags(outbounds).contains(tag)) {
+        ref.read(pendingProxySelectionProvider.notifier).selected = null;
+      }
     });
 
     return Scaffold(

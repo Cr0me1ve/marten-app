@@ -3,7 +3,9 @@ import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/directories/directories_provider.dart';
 import 'package:marten/features/connection/data/connection_repository.dart';
 import 'package:marten/features/connection/data/native_resume_config_synchronizer.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
+import 'package:marten/features/profile/data/profile_data_mapper.dart';
 import 'package:marten/features/profile/data/profile_data_providers.dart';
 import 'package:marten/features/settings/data/config_option_data_providers.dart';
 import 'package:marten/martencore/marten_core_service_provider.dart';
@@ -22,11 +24,30 @@ final nativeResumeConfigSynchronizerProvider = Provider<NativeResumeConfigSynchr
     profilePathResolver: ref.watch(profilePathResolverProvider),
     deviceIdentity: ref.watch(deviceIdentityProvider.future),
     publisher: ref.watch(nativeResumeConfigPublisherProvider),
-    resolveSelectedTag: (profile, tags) => resolveSelectedOutboundTag(
-      tags,
-      pending: pendingSelection.selected,
-      remembered: rememberedSelection.rememberedTagFor(profile.id, tags),
-    ),
+    readDestinationBypass: (subscription) =>
+        ref.read(configOptionRepositoryProvider).readDestinationBypass(subscription),
+    isProfileCurrent: (profile) async {
+      final latest = await ref.read(profileDataSourceProvider).watchActiveProfile().first;
+      return latest?.toEntity() == profile;
+    },
+    resolveSelectedTag: (profile, tags) => tags.isEmpty ? null : tags.first,
+    resolveSelectedTagFromConfig: (profile, tags, raw) async {
+      final items = selectionOutboundsFromConfig(raw, tags);
+      return resolveSelectedOutboundTag(
+        tags,
+        pending: pendingSelection.selectedForOutbounds(
+          profile.id,
+          items,
+          origin: routeSelectionOrigin(profile),
+          revision: profile.revision,
+        ),
+        remembered: await rememberedSelection.latestRememberedForOutbounds(
+          profile.id,
+          items,
+          origin: routeSelectionOrigin(profile),
+        ),
+      );
+    },
   );
 });
 

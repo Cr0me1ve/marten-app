@@ -5,13 +5,17 @@
 	<key>BASE_BUNDLE_IDENTIFIER</key>
 	<string>$(BASE_BUNDLE_IDENTIFIER)</string>
 	<key>MartenKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<string>$(AppIdentifierPrefix)$(BASE_BUNDLE_IDENTIFIER).shared</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>FirebaseCrashlyticsCollectionEnabled</key>
-	<true/>
+	<false/>
+	<key>FirebaseMessagingAutoInitEnabled</key>
+	<false/>
+	<key>FirebaseDataCollectionDefaultEnabled</key>
+	<false/>
 	<key>CFBundleDisplayName</key>
 	<string>Marten</string>
 	<key>CFBundleExecutable</key>
@@ -115,6 +119,9 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<!-- The TURNcoat dialer hosts the captcha proxy on 127.0.0.1:8765
+		     (plain HTTP, inside this app's process). The in-app WebView must
+		     be allowed to load it; everything else stays under ATS defaults. -->
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 		<key>NSExceptionDomains</key>
@@ -130,6 +137,10 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>This app needs camera access to scan QR codes</string>
+	<!-- iOS 14+ requires explicit consent for any traffic to private network
+	     addresses, including the captcha proxy that the Network Extension
+	     hosts on 127.0.0.1:8765. Without this key WKWebView gets an opaque
+	     "no route to host" the first time it tries to load the proxy. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Marten loads captcha challenges from the in-app proxy when establishing the tunnel.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

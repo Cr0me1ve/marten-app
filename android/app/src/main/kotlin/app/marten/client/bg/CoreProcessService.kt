@@ -14,6 +14,7 @@ import app.marten.core.libbox.Notification
 import app.marten.core.libbox.TunOptions
 import app.marten.core.mobile.Mobile
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -22,10 +23,13 @@ import kotlinx.coroutines.withContext
 class CoreProcessService : Service() {
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "marten-core-lifecycle") }
     private val control = Executors.newSingleThreadExecutor { Thread(it, "marten-core-cancel") }
+    // An admitted network barrier may overlap native startup; it must never
+    // queue behind Start or occupy the independent cancellation lane.
+    private val networkTransitions = Executors.newSingleThreadExecutor { Thread(it, "marten-core-network") }
     private var diagnosticsInitialized = false
     private val diagnosticsLock = Any()
     private var backgroundOpen = false
-    private val platforms = mutableListOf<CorePlatform>()
+    private val tunDescriptor = CoreTunDescriptorLease()
     private val binder = object : ICoreProcess.Stub() {
         override fun pid(): Int {
             check(Binder.getCallingUid() == Process.myUid())
@@ -34,7 +38,11 @@ class CoreProcessService : Service() {
         override fun submit(request: Bundle, result: ICoreResult) {
             check(Binder.getCallingUid() == Process.myUid())
             val operation = request.getString("op")
-            val executor = if (operation == "cancel" || operation == "diagnostics") control else lifecycle
+            val executor = when (operation) {
+                "cancel", "diagnostics" -> control
+                "sync_network" -> networkTransitions
+                else -> lifecycle
+            }
             executor.execute {
                 val response = Bundle()
                 try {
@@ -64,9 +72,8 @@ class CoreProcessService : Service() {
                         }
                         "setup" -> {
                             val platform = request.getBinder("platform")?.let {
-                                CorePlatform(ICorePlatform.Stub.asInterface(it))
+                                CorePlatform(ICorePlatform.Stub.asInterface(it), tunDescriptor)
                             }
-                            platform?.let { platforms.add(it) }
                             Mobile.setup(
                                 request.getString("base"), request.getString("work"), request.getString("temp"),
                                 request.getLong("mode"), request.getString("listen"), request.getString("secret"),
@@ -94,12 +101,12 @@ class CoreProcessService : Service() {
                                 }.getOrDefault(false)
                             }
                             Mobile.close(request.getLong("mode"))
-                            platforms.forEach { it.closeDescriptors() }
-                            platforms.clear()
+                            tunDescriptor.close()
                             check(networkReleased) { "Core network binding release failed" }
                         }
                         "reset" -> Mobile.resetNetwork()
                         "recover" -> Mobile.resetNetworkForRouteRecovery()
+                        "sync_network" -> Mobile.synchronizeNetwork(request.getLong("epoch"), request.getBoolean("force"))
                         "debug" -> Mobile.setDebug(request.getBoolean("debug"))
                         "key" -> response.putByteArray("value", Mobile.getServerPublicKey())
                         else -> error("Unsupported core operation")
@@ -123,7 +130,7 @@ class CoreProcessService : Service() {
     override fun onBind(intent: Intent): IBinder = binder
     override fun onDestroy() {
         runBlocking { DefaultNetworkListener.stop(this@CoreProcessService) }
-        lifecycle.shutdownNow(); control.shutdownNow()
+        lifecycle.shutdownNow(); control.shutdownNow(); networkTransitions.shutdownNow()
         super.onDestroy()
         // A clean unbind must also retire native listeners; no UI process is touched.
         app.marten.client.crashreporting.EarlyCrashReports.markExpectedCoreExit(applicationContext, Process.myPid())
@@ -131,15 +138,33 @@ class CoreProcessService : Service() {
     }
 }
 
-private class CorePlatform(private val remote: ICorePlatform) : PlatformInterfaceWrapper {
-    private var listener: InterfaceUpdateListener? = null
-    private val descriptors = mutableListOf<ParcelFileDescriptor>()
-    fun closeDescriptors() { synchronized(descriptors) { descriptors.forEach { runCatching { it.close() } }; descriptors.clear() } }
-    private val update = object : ICoreResult.Stub() {
-        override fun complete(result: Bundle) {
-            listener?.updateDefaultInterface(result.getString("name").orEmpty(), result.getInt("index"))
-        }
+/** Holds the Binder loan while the native stack takes its own duplicate. */
+internal class CoreTunDescriptorLease {
+    private var current: ParcelFileDescriptor? = null
+
+    @Synchronized fun replace(descriptor: ParcelFileDescriptor): Int {
+        val fd = descriptor.fd
+        val previous = current
+        current = descriptor
+        if (previous !== descriptor) runCatching { previous?.close() }
+        return fd
     }
+
+    @Synchronized fun close() {
+        val descriptor = current
+        current = null
+        runCatching { descriptor?.close() }
+    }
+}
+
+private class CorePlatform(
+    private val remote: ICorePlatform,
+    private val tunDescriptor: CoreTunDescriptorLease,
+) : PlatformInterfaceWrapper {
+    private class InterfaceRegistration(val listener: InterfaceUpdateListener) {
+        lateinit var callback: ICoreNetworkListener
+    }
+    private val registration = AtomicReference<InterfaceRegistration?>()
     private fun call(op: String, fill: Bundle.() -> Unit = {}): Bundle = remote.call(Bundle().apply {
         putString("op", op); fill()
     }).also { check(it.getBoolean("ok")) { "Core platform operation rejected" } }
@@ -152,8 +177,7 @@ private class CorePlatform(private val remote: ICorePlatform) : PlatformInterfac
     override fun protectSocket(fd: Int) = socket("protect", fd)
     override fun openTun(options: TunOptions): Int {
         val descriptor = remote.openTun(CoreTunSpec.from(options).toBundle()) ?: error("Missing TUN descriptor")
-        synchronized(descriptors) { descriptors.add(descriptor) }
-        return descriptor.fd
+        return tunDescriptor.replace(descriptor)
     }
     override fun findConnectionOwner(ipProtocol: Int, sourceAddress: String, sourcePort: Int,
         destinationAddress: String, destinationPort: Int): Int = call("owner") {
@@ -161,13 +185,23 @@ private class CorePlatform(private val remote: ICorePlatform) : PlatformInterfac
         putString("destination", destinationAddress); putInt("destinationPort", destinationPort)
     }.getInt("value")
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        this.listener = listener
-        call("monitor") { putBinder("listener", update) }
+        Libbox.expectDefaultInterfaceNetworkEpochs(listener)
+        val owner = InterfaceRegistration(listener)
+        owner.callback = object : ICoreNetworkListener.Stub() {
+            override fun update(name: String, index: Int, epoch: Long) {
+                check(Binder.getCallingUid() == Process.myUid())
+                if (registration.get() !== owner) return
+                if (epoch > 0L) Libbox.updateDefaultInterfaceForNetwork(owner.listener, name, index, epoch)
+                else owner.listener.updateDefaultInterface(name, index)
+            }
+        }
+        registration.set(owner)
+        call("monitor") { putBinder("network_listener", owner.callback.asBinder()) }
     }
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        if (this.listener === listener) {
-            this.listener = null
-            call("unmonitor")
+        val owner = registration.get()
+        if (owner?.listener === listener && registration.compareAndSet(owner, null)) {
+            call("unmonitor") { putBinder("network_listener", owner.callback.asBinder()) }
         }
     }
     override fun writePlatformLog(message: String) { call("log") { putString("message", message) } }

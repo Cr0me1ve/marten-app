@@ -1,18 +1,18 @@
-import 'package:dartx/dartx.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:installed_apps/index.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/router/dialog/dialog_notifier.dart';
+import 'package:marten/features/per_app_proxy/data/installed_app_catalog.dart';
 import 'package:marten/features/per_app_proxy/model/app_package_info.dart';
 import 'package:marten/features/per_app_proxy/model/per_app_proxy_mode.dart';
 import 'package:marten/features/per_app_proxy/model/pkg_flag.dart';
 import 'package:marten/features/per_app_proxy/overview/per_app_proxy_notifier.dart';
+import 'package:marten/features/per_app_proxy/widget/per_app_proxy_mode_menu.dart';
 import 'package:marten/utils/utils.dart';
 
 class PerAppProxyPage extends HookConsumerWidget with PresLogger {
@@ -30,14 +30,6 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
     }
   }
 
-  Future<Set<AppPackageInfo>> getApps(bool hideSystem) async {
-    if (!PlatformUtils.isAndroid) return {};
-    return (await InstalledApps.getInstalledApps(
-      hideSystem,
-      true,
-    )).map((e) => AppPackageInfo(packageName: e.packageName, name: e.name, icon: e.icon)).toSet();
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
@@ -47,61 +39,34 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
     final mode = ref.watch(Preferences.perAppProxyMode).toAppProxy();
     final currentMode = mode?.toPerAppProxy() ?? PerAppProxyMode.off;
     final selectedApps = ref.watch(PerAppProxyProvider(mode));
+    final catalog = ref.watch(installedAppCatalogProvider);
+    final icons = useMemoized(InstalledAppIconCache.new);
 
-    final hideSystemApps = useState(false);
+    final showAllApps = useState(false);
     final isSearching = useState(false);
     final searchQuery = useState("");
-    final sortListener = useState(false);
-
-    final allAppsFuture = useMemoized(() => getApps(false));
-    final hiddenAppsFuture = useState<Future<Set<AppPackageInfo>>?>(null);
-    final asyncApps = useFuture(allAppsFuture);
-    final asyncAppsHideSys = useFuture(hiddenAppsFuture.value);
-
-    final asyncFilteredApps = hideSystemApps.value ? asyncAppsHideSys : asyncApps;
 
     final displayedApps = useMemoized<AsyncValue<List<AppPackageInfo>>>(
-      () {
-        if (!(selectedApps.hasValue &&
-            selectedApps is AsyncData &&
-            asyncFilteredApps.hasData &&
-            asyncFilteredApps.connectionState == ConnectionState.done)) {
-          return const AsyncValue.loading();
-        }
-        final appsList = asyncFilteredApps.requireData.toList();
-        if (searchQuery.value.isBlank) {
-          appsList.sort((a, b) {
-            final priorityA = _getPriority(a, selectedApps.requireValue);
-            final priorityB = _getPriority(b, selectedApps.requireValue);
-            return priorityA.compareTo(priorityB);
-          });
-          return AsyncValue.data(appsList);
-        }
-        final filteredAppsList = appsList
-            .filter((e) => e.name.toLowerCase().contains(searchQuery.value.toLowerCase()))
-            .toList();
-        return AsyncValue.data(filteredAppsList);
-      },
-      [
-        asyncFilteredApps.connectionState == ConnectionState.done,
-        hideSystemApps.value,
-        selectedApps.hasValue,
-        searchQuery.value,
-        sortListener.value,
-      ],
-    );
-
-    if (mode != null) {
-      ref.listen(PerAppProxyProvider(mode), (previous, next) {
-        if (previous != null) {
-          if ((previous, next) case (AsyncData(value: final prevData), AsyncData(value: final nextData))) {
-            if (nextData.isNotEmpty) {
-              if ((nextData.length - prevData.length).abs() > 1) sortListener.value = !sortListener.value;
+      () => selectedApps.when(
+        data: (selected) => catalog.whenData((apps) {
+          final query = searchQuery.value.trim().toLowerCase();
+          final buckets = List.generate(4, (_) => <AppPackageInfo>[]);
+          for (final app in apps) {
+            if (!app.isVisible(showAll: showAllApps.value)) continue;
+            if (query.isNotEmpty &&
+                !app.name.toLowerCase().contains(query) &&
+                !app.packageName.toLowerCase().contains(query)) {
+              continue;
             }
+            buckets[_getPriority(app, selected) - 1].add(app);
           }
-        }
-      });
-    }
+          return [for (final bucket in buckets) ...bucket];
+        }),
+        error: AsyncValue.error,
+        loading: () => const AsyncValue.loading(),
+      ),
+      [catalog, selectedApps, showAllApps.value, searchQuery.value],
+    );
 
     final scrollController = useScrollController();
     const double scrollThreshold = 300.0;
@@ -114,12 +79,47 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
       scrollController.addListener(listener);
       return () => scrollController.removeListener(listener);
     }, []);
-    useEffect(() {
-      showScrollToTop.value = false;
-      return null;
-    }, [displayedApps]);
-
     void exitToSettingsRoot() => context.goNamed('settings');
+
+    final filters = PreferredSize(
+      preferredSize: const Size.fromHeight(48),
+      child: SizedBox(
+        height: 48,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          children: [
+            PerAppProxyModeMenu(
+              mode: currentMode,
+              onChanged: (newMode) async {
+                if (ref.read(Preferences.autoAppsSelectionRegion) != null) {
+                  await ref.read(PerAppProxyProvider(mode).notifier).clearAutoSelected();
+                }
+                if (newMode != PerAppProxyMode.off) {
+                  await ref.read(PerAppProxyProvider(newMode.toAppProxy()).notifier).syncNativeSelection();
+                }
+                await ref.read(Preferences.perAppProxyMode.notifier).update(newMode);
+                if (newMode == PerAppProxyMode.off && context.mounted) {
+                  exitToSettingsRoot();
+                }
+              },
+            ),
+            const Gap(8),
+            ChoiceChip(
+              label: Text(t.pages.settings.routing.perAppProxy.showAllApps),
+              selected: showAllApps.value,
+              onSelected: (value) => showAllApps.value = value,
+            ),
+            const Gap(8),
+            ActionChip(
+              avatar: const Icon(FluentIcons.cloud_link_24_regular, size: 18),
+              label: Text(t.pages.settings.routing.perAppProxy.subscriptionBypass.entry),
+              onPressed: () => context.goNamed('subscriptionBypass'),
+            ),
+          ],
+        ),
+      ),
+    );
 
     return PopScope(
       canPop: false,
@@ -129,6 +129,7 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
       child: Scaffold(
         appBar: isSearching.value
             ? AppBar(
+                bottom: filters,
                 title: TextFormField(
                   onChanged: (value) => searchQuery.value = value,
                   autofocus: true,
@@ -233,72 +234,7 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
                     ),
                   ),
                 ],
-                bottom: PreferredSize(
-                  preferredSize: const Size.fromHeight(48),
-                  child: SizedBox(
-                    height: 48,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      children: [
-                        PopupMenuButton(
-                          borderRadius: BorderRadius.circular(8),
-                          position: PopupMenuPosition.under,
-                          tooltip: currentMode.present(t).message,
-                          initialValue: currentMode,
-                          onSelected: (e) async {
-                            if (ref.read(Preferences.autoAppsSelectionRegion) != null) {
-                              await ref.read(PerAppProxyProvider(mode).notifier).clearAutoSelected();
-                            }
-                            if (e != PerAppProxyMode.off) {
-                              await ref.read(PerAppProxyProvider(e.toAppProxy()).notifier).syncNativeSelection();
-                            }
-                            await ref.read(Preferences.perAppProxyMode.notifier).update(e);
-                            if (e == PerAppProxyMode.off && context.mounted) {
-                              exitToSettingsRoot();
-                            }
-                          },
-                          itemBuilder: (context) => PerAppProxyMode.values
-                              .map((e) => PopupMenuItem(value: e, child: Text(e.present(t).message)))
-                              .toList(),
-                          child: Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(8),
-                              color: theme.colorScheme.surface,
-                              border: Border.all(color: theme.colorScheme.outlineVariant),
-                            ),
-                            child: Row(
-                              children: [
-                                const Gap(16),
-                                Text(mode?.present(t).title ?? ''),
-                                const Gap(4),
-                                Icon(Icons.arrow_drop_down_rounded, color: theme.colorScheme.onSurfaceVariant),
-                                const Gap(8),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const Gap(8),
-                        ChoiceChip(
-                          label: Text(t.pages.settings.routing.perAppProxy.hideSysApps),
-                          selected: hideSystemApps.value,
-                          onSelected: (value) {
-                            if (value && hiddenAppsFuture.value == null) {
-                              hiddenAppsFuture.value = getApps(true);
-                            }
-                            hideSystemApps.value = value;
-                          },
-                        ),
-                        const Gap(8),
-                        ActionChip(
-                          avatar: const Icon(FluentIcons.cloud_link_24_regular, size: 18),
-                          label: Text(t.pages.settings.routing.perAppProxy.subscriptionBypass.entry),
-                          onPressed: () => context.goNamed('subscriptionBypass'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                bottom: filters,
               ),
         floatingActionButton: showScrollToTop.value
             ? FloatingActionButton(
@@ -355,6 +291,7 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
                     final package = packages[index];
                     final flag = selectedApps.requireValue[package.packageName];
                     return CheckboxListTile.adaptive(
+                      key: ValueKey(package.packageName),
                       title: Row(
                         children: [
                           Flexible(child: Text(package.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -377,9 +314,7 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
                       value: flag == null ? false : PkgFlag.checkboxValue(flag),
                       tristate: true,
                       onChanged: (_) => ref.read(PerAppProxyProvider(mode).notifier).updatePkg(package.packageName),
-                      secondary: package.icon == null
-                          ? null
-                          : Image.memory(package.icon!, width: 48, height: 48, cacheWidth: 48, cacheHeight: 48),
+                      secondary: _InstalledAppIcon(packageName: package.packageName, icons: icons),
                     );
                   },
                   itemCount: packages.length,
@@ -391,6 +326,22 @@ class PerAppProxyPage extends HookConsumerWidget with PresLogger {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _InstalledAppIcon extends HookWidget {
+  const _InstalledAppIcon({required this.packageName, required this.icons});
+
+  final String packageName;
+  final InstalledAppIconCache icons;
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = useFuture(useMemoized(() => icons.load(packageName), [icons, packageName])).data;
+    return SizedBox.square(
+      dimension: 48,
+      child: bytes == null ? const Icon(Icons.apps_rounded) : Image.memory(bytes, cacheWidth: 96, cacheHeight: 96),
     );
   }
 }

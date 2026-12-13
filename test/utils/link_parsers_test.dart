@@ -4,297 +4,252 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marten/utils/link_parsers.dart';
 
+Set<String> _androidSchemes() {
+  final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+  final pattern = RegExp(r'<data\s+[^>]*android:scheme="([^"]+)"[^>]*/>');
+  return pattern.allMatches(manifest).map((match) => match.group(1)!).toSet();
+}
+
+Set<String> _plistSchemes(String path) {
+  final plist = File(path).readAsStringSync();
+  final arrays = RegExp('<key>CFBundleURLSchemes</key>\\s*<array>(.*?)</array>', dotAll: true);
+  final strings = RegExp('<string>([^<]+)</string>');
+  return arrays
+      .allMatches(plist)
+      .expand((array) => strings.allMatches(array.group(1)!))
+      .map((match) => match.group(1)!)
+      .toSet();
+}
+
+Set<String> _yamlSchemes(String path, String key) {
+  final lines = File(path).readAsLinesSync();
+  final values = <String>{};
+  var reading = false;
+
+  for (final line in lines) {
+    if (!reading && RegExp('^\\s*${RegExp.escape(key)}:\\s*\$').hasMatch(line)) {
+      reading = true;
+      continue;
+    }
+    if (!reading) continue;
+    final item = RegExp(r'^\s*-\s*(.+?)\s*$').firstMatch(line);
+    if (item == null) break;
+    const prefix = 'x-scheme-handler/';
+    final value = item.group(1)!;
+    if (value.startsWith(prefix)) values.add(value.substring(prefix.length));
+  }
+  return values;
+}
+
+Set<String> _windowsSchemes(String path) {
+  final config = File(path).readAsStringSync();
+  final match = RegExp(r'^protocol_activation:\s*(.*)$', multiLine: true).firstMatch(config);
+  if (match == null || match.group(1)!.trim().isEmpty) return {};
+  return match.group(1)!.split(',').map((value) => value.trim()).where((value) => value.isNotEmpty).toSet();
+}
+
+Set<String> _appDataSchemes(String path) {
+  final appData = File(path).readAsStringSync();
+  return RegExp(
+    r'<mime-type>\s*x-scheme-handler/([^<]+)\s*</mime-type>',
+  ).allMatches(appData).map((match) => match.group(1)!.trim()).where((scheme) => scheme.isNotEmpty).toSet();
+}
+
+String _base64(String value) => base64Encode(utf8.encode(value));
+
+String _base64Url(String value) => base64Url.encode(utf8.encode(value)).replaceAll('=', '');
+
+String _jsonQuery(Map<String, Object> value) => Uri.encodeComponent(jsonEncode(value));
+
+void _expectParsed(String input, {required String url, String name = '', String? pushEndpoint}) {
+  final parsed = LinkParser.deep(input);
+
+  expect(parsed, isNotNull, reason: input);
+  expect(parsed!.url, url, reason: input);
+  expect(parsed.name, name, reason: input);
+  expect(parsed.pushEndpoint, pushEndpoint, reason: input);
+}
+
 void main() {
-  Set<String> extractAndroidSchemes() {
-    final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
-    final schemePattern = RegExp(r'<data\s+[^>]*android:scheme="([^"]+)"[^>]*/>');
-    return schemePattern.allMatches(manifest).map((m) => m.group(1)!).toSet();
-  }
+  group('deep-link subscription wrappers', () {
+    test('extracts URL and name from Marten query and path forms', () {
+      _expectParsed(
+        'marten://import?url=https://sub.example/abc&name=mySub',
+        url: 'https://sub.example/abc',
+        name: 'mySub',
+      );
+      _expectParsed('marten://import/https://sub.example/abc#myName', url: 'https://sub.example/abc', name: 'myName');
+    });
 
-  Set<String> extractPlistSchemes(String plistPath) {
-    final plist = File(plistPath).readAsStringSync();
-    final arrayPattern = RegExp('<key>CFBundleURLSchemes</key>\\s*<array>(.*?)</array>', dotAll: true);
-    final stringPattern = RegExp('<string>([^<]+)</string>');
-    final schemes = <String>{};
+    test('accepts established import query wrappers, including legacy Hiddify links', () {
+      final cases = <({String label, String input, String url, String name})>[
+        (
+          label: 'v2rayng query',
+          input: 'v2rayng://install-config?url=https://sub.example/abc',
+          url: 'https://sub.example/abc',
+          name: '',
+        ),
+        (
+          label: 'Hiddify query',
+          input: 'hiddify://import?url=https://sub.example/def&name=legacyHiddify',
+          url: 'https://sub.example/def',
+          name: 'legacyHiddify',
+        ),
+        (
+          label: 'Loon sub query',
+          input: 'loon://import?sub=${Uri.encodeComponent('https://sub.example/loon')}',
+          url: 'https://sub.example/loon',
+          name: '',
+        ),
+        (
+          label: 'V2Box query',
+          input: 'v2box://install-sub?url=https://sub.example/v2box&name=v2box',
+          url: 'https://sub.example/v2box',
+          name: 'v2box',
+        ),
+      ];
 
-    for (final match in arrayPattern.allMatches(plist)) {
-      final content = match.group(1)!;
-      for (final scheme in stringPattern.allMatches(content)) {
-        schemes.add(scheme.group(1)!);
+      for (final testCase in cases) {
+        _expectParsed(testCase.input, url: testCase.url, name: testCase.name);
       }
-    }
-
-    return schemes;
-  }
-
-  String base64Text(String value) => base64Encode(utf8.encode(value));
-
-  String base64UrlText(String value) => base64Url.encode(utf8.encode(value)).replaceAll('=', '');
-
-  String encodeJson(Map<String, Object> value) => Uri.encodeComponent(jsonEncode(value));
-
-  Set<String> extractProtocolActivationSchemes(String path) {
-    final config = File(path).readAsStringSync();
-    final directMatch = RegExp(r'^protocol_activation:\s*(.*)$', multiLine: true).firstMatch(config);
-    if (directMatch == null) return {};
-    final raw = directMatch.group(1)!.trim();
-    if (raw.isEmpty) return {};
-    return raw.split(',').map((value) => value.trim()).where((value) => value.isNotEmpty).toSet();
-  }
-
-  Set<String> extractYamlListSchemes(String path, String key) {
-    final lines = File(path).readAsStringSync().split('\n');
-    final list = <String>{};
-    var collect = false;
-
-    for (final line in lines) {
-      if (!collect && RegExp(r'^\s*' + RegExp.escape(key) + r':\s*$').hasMatch(line)) {
-        collect = true;
-        continue;
-      }
-      if (collect) {
-        final valueMatch = RegExp(r'^\s*-\s*(.+?)\s*$').firstMatch(line);
-        if (valueMatch == null) {
-          break;
-        }
-        final raw = valueMatch.group(1)!;
-        const prefix = 'x-scheme-handler/';
-        if (raw.startsWith(prefix)) {
-          list.add(raw.substring(prefix.length));
-        }
-      }
-    }
-
-    return list;
-  }
-
-  Set<String> extractAppDataSchemeMimeTypes(String path) {
-    final appdata = File(path).readAsStringSync();
-    final pattern = RegExp(r'<mime-type>\s*x-scheme-handler/([^<]+)\s*</mime-type>');
-    return pattern
-        .allMatches(appdata)
-        .map((match) => match.group(1)!.trim())
-        .where((scheme) => scheme.isNotEmpty)
-        .toSet();
-  }
-
-  group("LinkParser.deep", () {
-    test("marten://?url=... extracts wrapped subscription URL", () {
-      final r = LinkParser.deep('marten://import?url=https://sub.example/abc&name=mySub');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/abc'));
-      expect(r.name, equals('mySub'));
     });
 
-    test("marten:// without url query falls back to path+fragment", () {
-      final r = LinkParser.deep('marten://import/https://sub.example/abc#myName');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/abc'));
-      expect(r.name, equals('myName'));
+    test('decodes encoded Hiddify paths without losing local share-link fragments', () {
+      _expectParsed(
+        'hiddify://import/${Uri.encodeComponent('https://sub.example/ghi')}#myHiddify',
+        url: 'https://sub.example/ghi',
+        name: 'myHiddify',
+      );
+      _expectParsed(
+        'hiddify://import/${Uri.encodeComponent('vless://uuid@sub.example:443?security=xtls#node')}#myVless',
+        url: 'vless://uuid@sub.example:443?security=xtls#node',
+        name: 'myVless',
+      );
     });
 
-    test("v2rayng://?url=... is recognized", () {
-      final r = LinkParser.deep('v2rayng://install-config?url=https://sub.example/abc');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/abc'));
-    });
-
-    test("hiddify legacy ?url query form is recognized", () {
-      final r = LinkParser.deep('hiddify://import?url=https://sub.example/def&name=legacyHiddify');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/def'));
-      expect(r.name, equals('legacyHiddify'));
-    });
-
-    test("hiddify path form with fragment name is recognized", () {
-      final r = LinkParser.deep('hiddify://import/${Uri.encodeComponent("https://sub.example/ghi")}#myHiddify');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/ghi'));
-      expect(r.name, equals('myHiddify'));
-    });
-
-    test("hiddify percent-encoded local share-link in path form preserves name and link", () {
-      final encodedVless = Uri.encodeComponent("vless://uuid@sub.example:443?security=xtls#node");
-      final r = LinkParser.deep('hiddify://import/$encodedVless#myVless');
-      expect(r, isNotNull);
-      expect(r!.url, equals('vless://uuid@sub.example:443?security=xtls#node'));
-      expect(r.name, equals('myVless'));
-    });
-
-    test("loon's `import` + `sub` query wrapper extracts remote URL", () {
-      final r = LinkParser.deep('loon://import?sub=${Uri.encodeComponent("https://sub.example/loon")}');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/loon'));
-      expect(r.name, isEmpty);
-    });
-
-    test("quantumult-x add-resource parses first server_remote URL from encoded JSON", () {
-      final encodedRemote = encodeJson({
+    test('extracts the first remote-resource URL from Quantumult X JSON', () {
+      final remoteResource = _jsonQuery({
         'server_remote': ['https://sub.example/qx, tag=primary', 'https://sub.example/qx-backup, tag=backup'],
       });
-      final r = LinkParser.deep('quantumult-x:///add-resource?remote-resource=$encodedRemote');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/qx'));
-      expect(r.name, isEmpty);
+
+      _expectParsed('quantumult-x:///add-resource?remote-resource=$remoteResource', url: 'https://sub.example/qx');
     });
 
-    test("sub wrapper decodes base64 payload URL", () {
-      final r = LinkParser.deep('sub://aHR0cHM6Ly9zdWIuZXhhbXBsZS9zdWJzY3JpcHQ=');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/subscript'));
+    test('decodes the base64 subscription wrapper', () {
+      _expectParsed('sub://aHR0cHM6Ly9zdWIuZXhhbXBsZS9zdWJzY3JpcHQ=', url: 'https://sub.example/subscript');
     });
 
-    test("happ://add with raw URL is recognized", () {
-      final r = LinkParser.deep('happ://add/https://sub.example/happ-raw');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/happ-raw'));
-      expect(r.name, isEmpty);
-    });
+    test('supports Happ raw, percent-encoded, base64, and base64url URL payloads', () {
+      final cases = <({String label, String payload, String url})>[
+        (label: 'raw', payload: 'https://sub.example/happ-raw', url: 'https://sub.example/happ-raw'),
+        (
+          label: 'percent encoded',
+          payload: Uri.encodeComponent('https://sub.example/happ-encoded'),
+          url: 'https://sub.example/happ-encoded',
+        ),
+        (label: 'base64', payload: _base64('https://sub.example/happ-base64'), url: 'https://sub.example/happ-base64'),
+        (
+          label: 'base64url',
+          payload: _base64Url('https://sub.example/happ-base64url'),
+          url: 'https://sub.example/happ-base64url',
+        ),
+      ];
 
-    test("happ://add with percent-encoded URL is recognized", () {
-      final r = LinkParser.deep('happ://add/${Uri.encodeComponent("https://sub.example/happ-encoded")}');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/happ-encoded'));
-      expect(r.name, isEmpty);
-    });
-
-    test("happ://add with base64 URL is recognized", () {
-      final r = LinkParser.deep('happ://add/${base64Text("https://sub.example/happ-base64")}');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/happ-base64'));
-      expect(r.name, isEmpty);
-    });
-
-    test("happ://add with base64url URL is recognized", () {
-      final r = LinkParser.deep('happ://add/${base64UrlText("https://sub.example/happ-base64url")}');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/happ-base64url'));
-      expect(r.name, isEmpty);
-    });
-
-    test("happ://crypt and happ://crypto payloads are rejected", () {
-      expect(LinkParser.deep('happ://crypt/https://sub.example/crypto'), isNull);
-      expect(LinkParser.deep('happ://crypto/https://sub.example/crypto'), isNull);
-      expect(LinkParser.deep('happ://crypts/https://sub.example/crypto'), isNull);
-    });
-
-    test("happ raw inner URL keeps query component", () {
-      final encodedInner = Uri.encodeComponent('https://sub.example/happ-raw?token=abc');
-      final r = LinkParser.deep('happ://add/$encodedInner');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/happ-raw?token=abc'));
-    });
-
-    test("happ raw path-wrapped URL keeps `name` query in URL payload", () {
-      final r = LinkParser.deep('happ://add/https://sub.example/profile?name=token-value');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/profile?name=token-value'));
-      expect(r.name, equals('token-value'));
-    });
-
-    test("flclashx/koala-clash/prizrak-box wrappers decode URL payload", () {
-      for (final scheme in ['flclashx', 'koala-clash', 'prizrak-box']) {
-        final encodedUrl = Uri.encodeComponent('https://sub.example/shared-config');
-        final r = LinkParser.deep('$scheme://install-config?url=$encodedUrl&name=$scheme');
-        expect(r, isNotNull, reason: scheme);
-        expect(r!.url, equals('https://sub.example/shared-config'));
-        expect(r.name, equals(scheme));
+      for (final testCase in cases) {
+        _expectParsed('happ://add/${testCase.payload}', url: testCase.url);
       }
     });
 
-    test("incy://add and icny://add are both recognized", () {
-      for (final scheme in ['incy', 'icny']) {
-        final r = LinkParser.deep('$scheme://add/https://sub.example/$scheme');
-        expect(r, isNotNull);
-        expect(r!.url, equals('https://sub.example/$scheme'));
-      }
-    });
-
-    test("streisand://import supports percent-encoded URL", () {
-      final r = LinkParser.deep('streisand://import/${Uri.encodeComponent("https://sub.example/streisand")}');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/streisand'));
-      expect(r.name, isEmpty);
-    });
-
-    test("v2box://install-sub uses query-wrapped URL", () {
-      final r = LinkParser.deep('v2box://install-sub?url=https://sub.example/v2box&name=v2box');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/v2box'));
-      expect(r.name, equals('v2box'));
-    });
-
-    test("shadowrocket://add/sub://<base64 URL> uses remark as name", () {
-      final r = LinkParser.deep(
-        'shadowrocket://add/sub://${base64Text("https://sub.example/shadowrocket")}?remark=sr-profile',
+    test('preserves Happ URL query data and rejects crypto wrapper variants', () {
+      _expectParsed(
+        'happ://add/${Uri.encodeComponent('https://sub.example/happ-raw?token=abc')}',
+        url: 'https://sub.example/happ-raw?token=abc',
       );
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://sub.example/shadowrocket'));
-      expect(r.name, equals('sr-profile'));
-    });
+      _expectParsed(
+        'happ://add/https://sub.example/profile?name=token-value',
+        url: 'https://sub.example/profile?name=token-value',
+        name: 'token-value',
+      );
 
-    test("stash/surge/clash/sing-box query wrappers are recognized", () {
-      for (final scheme in ['stash', 'surge', 'clash', 'sing-box']) {
-        final r = LinkParser.deep('$scheme://import?url=https://sub.example/$scheme&name=$scheme');
-        expect(r, isNotNull);
-        expect(r!.url, equals('https://sub.example/$scheme'));
-        expect(r.name, equals(scheme));
+      for (final path in <String>['crypt', 'crypto', 'crypts']) {
+        expect(LinkParser.deep('happ://$path/https://sub.example/crypto'), isNull, reason: path);
       }
     });
 
-    test("javascript/file payloads are rejected", () {
-      expect(LinkParser.deep('javascript:alert("x")'), isNull);
-      expect(LinkParser.deep('file:///tmp/malformed.json'), isNull);
-    });
+    test('accepts supported third-party install and share wrappers', () {
+      for (final scheme in <String>['flclashx', 'koala-clash', 'prizrak-box']) {
+        _expectParsed(
+          '$scheme://install-config?url=${Uri.encodeComponent('https://sub.example/shared-config')}&name=$scheme',
+          url: 'https://sub.example/shared-config',
+          name: scheme,
+        );
+      }
 
-    test("edge import link extracts remote subscription URL", () {
-      final r = LinkParser.deep('marten://import?url=https%3A%2F%2Fedge.example.net%2Fsub%2Ftoken-1&name=Alice');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://edge.example.net/sub/token-1'));
-      expect(r.name, equals('Alice'));
-    });
+      for (final scheme in <String>['incy', 'icny']) {
+        _expectParsed('$scheme://add/https://sub.example/$scheme', url: 'https://sub.example/$scheme');
+      }
 
-    test("marten import link accepts HTTPS push endpoint", () {
-      final r = LinkParser.deep(
-        'marten://import?url=https%3A%2F%2Fedge.example.net%2Fsub%2Ftoken-1&name=Alice&push='
-        '${Uri.encodeComponent('https://edge.example.net/device/push')}',
+      _expectParsed(
+        'streisand://import/${Uri.encodeComponent('https://sub.example/streisand')}',
+        url: 'https://sub.example/streisand',
       );
-      expect(r, isNotNull);
-      expect(r!.pushEndpoint, equals('https://edge.example.net/device/push'));
+      _expectParsed(
+        'shadowrocket://add/sub://${_base64('https://sub.example/shadowrocket')}?remark=sr-profile',
+        url: 'https://sub.example/shadowrocket',
+        name: 'sr-profile',
+      );
+
+      for (final scheme in <String>['stash', 'surge', 'clash', 'sing-box']) {
+        _expectParsed(
+          '$scheme://import?url=https://sub.example/$scheme&name=$scheme',
+          url: 'https://sub.example/$scheme',
+          name: scheme,
+        );
+      }
     });
 
-    test("marten import link rejects unsafe push endpoints", () {
-      final url = 'marten://import?url=https%3A%2F%2Fedge.example.net%2Fsub%2Ftoken-1&name=Alice&push=';
+    test('accepts a Marten HTTPS push endpoint and rejects unsafe variants', () {
+      const import = 'marten://import?url=https%3A%2F%2Fedge.example.net%2Fsub%2Ftoken-1&name=Alice';
+      _expectParsed(
+        '$import&push=${Uri.encodeComponent('https://edge.example.net/device/push')}',
+        url: 'https://edge.example.net/sub/token-1',
+        name: 'Alice',
+        pushEndpoint: 'https://edge.example.net/device/push',
+      );
 
-      expect(LinkParser.deep('$url${Uri.encodeComponent('http://edge.example.net/device/push')}'), isNull);
-      expect(LinkParser.deep('$url${Uri.encodeComponent('https://user:pass@edge.example.net/device/push')}'), isNull);
-      expect(LinkParser.deep('$url${Uri.encodeComponent('https://edge.example.net/device/push?x=1')}'), isNull);
-      expect(LinkParser.deep('$url${Uri.encodeComponent('https://edge.example.net/device/push#frag')}'), isNull);
+      for (final push in <String>[
+        'http://edge.example.net/device/push',
+        'https://user:pass@edge.example.net/device/push',
+        'https://edge.example.net/device/push?x=1',
+        'https://edge.example.net/device/push#frag',
+      ]) {
+        expect(LinkParser.deep('$import&push=${Uri.encodeComponent(push)}'), isNull, reason: push);
+      }
     });
 
-    test("unknown scheme returns null", () {
-      expect(LinkParser.deep('legacy://import?url=https://sub.example/abc'), isNull);
-      expect(LinkParser.deep('foo://bar'), isNull);
-    });
-
-    test("malformed input returns null", () {
-      expect(LinkParser.deep(''), isNull);
-      expect(LinkParser.deep('not a uri'), isNull);
+    test('rejects unsupported schemes and malformed input', () {
+      for (final input in <String>[
+        'javascript:alert("x")',
+        'file:///tmp/malformed.json',
+        'legacy://import?url=https://sub.example/abc',
+        'foo://bar',
+        '',
+        'not a uri',
+      ]) {
+        expect(LinkParser.deep(input), isNull, reason: input);
+      }
     });
   });
 
-  group("LinkParser.protocols", () {
-    test("uses marten only", () {
+  group('registered link protocols', () {
+    test('keeps the Marten app protocol and TURNcoat link protocol registered', () {
       expect(LinkParser.protocols, contains('marten'));
       expect(LinkParser.protocols, isNot(contains('legacy')));
-    });
-
-    test("includes turncoat for native single-server share links", () {
       expect(LinkParser.protocols, contains('turncoat'));
     });
 
-    test("contains updated deep-link schemes", () {
-      for (final scheme in [
+    test('registers every supported import wrapper', () {
+      final wrappers = <String>{
         'hiddify',
         'happ',
         'incy',
@@ -310,90 +265,71 @@ void main() {
         'koala-clash',
         'prizrak-box',
         'sub',
-      ]) {
-        expect(LinkParser.protocols, contains(scheme));
-      }
+      };
+
+      expect(LinkParser.protocols, containsAll(wrappers));
     });
 
-    test("matches Android manifest URL schemes", () {
-      expect(extractAndroidSchemes(), equals(LinkParser.protocols.toSet()));
+    test('keeps Android and Apple URL declarations aligned with parser protocols', () {
+      final expected = LinkParser.protocols.toSet();
+
+      expect(_androidSchemes(), expected);
+      expect(_plistSchemes('ios/Runner/Info.plist'), expected);
+      expect(_plistSchemes('macos/Runner/Info.plist'), expected);
     });
 
-    test("matches iOS Info.plist URL schemes", () {
-      expect(extractPlistSchemes('ios/Runner/Info.plist'), equals(LinkParser.protocols.toSet()));
-    });
+    test('registers added desktop schemes in all supported package formats', () {
+      const added = <String>{'flclashx', 'koala-clash', 'prizrak-box'};
 
-    test("matches macOS Info.plist URL schemes", () {
-      expect(extractPlistSchemes('macos/Runner/Info.plist'), equals(LinkParser.protocols.toSet()));
-    });
-
-    test("contains flclashx/koala-clash/prizrak-box in desktop packaging scheme registration", () {
-      final desktopSchemes = ['flclashx', 'koala-clash', 'prizrak-box'];
-      final protocolActivationSchemes = extractProtocolActivationSchemes('windows/packaging/msix/make_config.yaml');
-      final appDataSchemes = extractAppDataSchemeMimeTypes('linux/packaging/app.marten.client.appdata.xml');
-      final debSchemes = extractYamlListSchemes('linux/packaging/deb/make_config.yaml', 'supported_mime_type');
-      final appImageSchemes = extractYamlListSchemes(
-        'linux/packaging/appimage/make_config.yaml',
-        'supported_mime_type',
-      );
-
-      for (final scheme in desktopSchemes) {
-        expect(protocolActivationSchemes, contains(scheme), reason: 'windows msix');
-        expect(appDataSchemes, contains(scheme), reason: 'linux appdata');
-        expect(debSchemes, contains(scheme), reason: 'linux deb');
-        expect(appImageSchemes, contains(scheme), reason: 'linux appimage');
-      }
+      expect(_windowsSchemes('windows/packaging/msix/make_config.yaml'), containsAll(added));
+      expect(_appDataSchemes('linux/packaging/app.marten.client.appdata.xml'), containsAll(added));
+      expect(_yamlSchemes('linux/packaging/deb/make_config.yaml', 'supported_mime_type'), containsAll(added));
+      expect(_yamlSchemes('linux/packaging/appimage/make_config.yaml', 'supported_mime_type'), containsAll(added));
     });
   });
 
-  group("LinkParser.isRemoteProfileUrl", () {
-    test("accepts remote HTTPS profile URL and rejects unsupported schemes", () {
+  group('remote profile URL classification and manual parsing', () {
+    test('accepts HTTPS profile URLs and rejects non-remote payload schemes', () {
       expect(LinkParser.isRemoteProfileUrl('https://sub.example/abc'), isTrue);
-      expect(LinkParser.isRemoteProfileUrl('vless://example.com/path'), isFalse);
-      expect(LinkParser.isRemoteProfileUrl('file:///tmp/config.json'), isFalse);
-      expect(LinkParser.isRemoteProfileUrl('javascript:alert(1)'), isFalse);
-    });
-  });
-
-  group("LinkParser.parse", () {
-    test("keeps manual remote URL import available", () {
-      final r = LinkParser.parse('https://edge.example.net/sub/token-1');
-      expect(r, isNotNull);
-      expect(r!.url, equals('https://edge.example.net/sub/token-1'));
+      for (final input in <String>['vless://example.com/path', 'file:///tmp/config.json', 'javascript:alert(1)']) {
+        expect(LinkParser.isRemoteProfileUrl(input), isFalse, reason: input);
+      }
     });
 
-    test("leaves JSON content for local import path", () {
+    test('keeps manual HTTPS imports and local JSON content on their separate paths', () {
+      final remote = LinkParser.parse('https://edge.example.net/sub/token-1');
+
+      expect(remote, isNotNull);
+      expect(remote!.url, 'https://edge.example.net/sub/token-1');
       expect(LinkParser.parse('{"outbounds":[]}'), isNull);
     });
 
-    test("rejects javascript and file payloads in parse flow", () {
-      expect(LinkParser.parse('javascript:alert("x")'), isNull);
-      expect(LinkParser.parse('file:///tmp/malformed.json'), isNull);
+    test('rejects unsafe content and Happ crypto wrappers in the parse flow', () {
+      for (final input in <String>[
+        'javascript:alert("x")',
+        'file:///tmp/malformed.json',
+        'happ://crypto/https://sub.example/crypto',
+        'happ://crypt/https://sub.example/crypto',
+      ]) {
+        expect(LinkParser.parse(input), isNull, reason: input);
+      }
     });
 
-    test("rejects happ://crypto payloads in parse flow", () {
-      expect(LinkParser.parse('happ://crypto/https://sub.example/crypto'), isNull);
-      expect(LinkParser.parse('happ://crypt/https://sub.example/crypto'), isNull);
-    });
-
-    test("leaves malformed turncoat URI for local import path without throwing", () {
+    test('leaves a malformed TURNcoat URI for local import handling without throwing', () {
       expect(() => LinkParser.parse('turncoat://@@@@'), returnsNormally);
       expect(LinkParser.parse('turncoat://@@@@'), isNull);
     });
   });
 
-  group("safeDecodeBase64", () {
-    test("decodes standard base64 payload", () {
-      expect(safeDecodeBase64(base64Text("https://sub.example/base")), equals('https://sub.example/base'));
+  group('base64 payload decoding', () {
+    test('decodes padded standard base64 and unpadded base64url', () {
+      expect(safeDecodeBase64(_base64('https://sub.example/base')), 'https://sub.example/base');
+      expect(safeDecodeBase64(_base64Url('https://sub.example/base64url')), 'https://sub.example/base64url');
     });
 
-    test("decodes base64url payload", () {
-      expect(safeDecodeBase64(base64UrlText("https://sub.example/base64url")), equals('https://sub.example/base64url'));
-    });
-
-    test("returns malformed turncoat URI unchanged", () {
+    test('returns malformed TURNcoat input unchanged instead of throwing', () {
       expect(() => safeDecodeBase64('turncoat://@@@@'), returnsNormally);
-      expect(safeDecodeBase64('turncoat://@@@@'), equals('turncoat://@@@@'));
+      expect(safeDecodeBase64('turncoat://@@@@'), 'turncoat://@@@@');
     });
   });
 }

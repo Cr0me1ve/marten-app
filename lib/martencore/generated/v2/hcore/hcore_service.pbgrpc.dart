@@ -16,6 +16,7 @@ import 'package:grpc/service_api.dart' as $grpc;
 import 'package:protobuf/protobuf.dart' as $pb;
 
 import '../hcommon/common.pb.dart' as $2;
+import 'desktop_route.pb.dart' as $9;
 import 'hcore.pb.dart' as $1;
 
 export 'hcore_service.pb.dart';
@@ -82,6 +83,10 @@ class CoreClient extends $grpc.Client {
       '/hcore.Core/ProbeSelectedRoute',
       ($1.UrlTestRequest value) => value.writeToBuffer(),
       ($core.List<$core.int> value) => $1.OutboundInfo.fromBuffer(value));
+  static final _$recoverDesktopRoute = $grpc.ClientMethod<$9.DesktopRouteRecoveryRequest, $9.DesktopRouteRecoveryStatus>(
+      '/hcore.Core/RecoverDesktopRoute',
+      ($9.DesktopRouteRecoveryRequest value) => value.writeToBuffer(),
+      ($core.List<$core.int> value) => $9.DesktopRouteRecoveryStatus.fromBuffer(value));
   static final _$getSystemProxyStatus = $grpc.ClientMethod<$2.Empty, $1.SystemProxyStatus>(
       '/hcore.Core/GetSystemProxyStatus',
       ($2.Empty value) => value.writeToBuffer(),
@@ -163,6 +168,10 @@ class CoreClient extends $grpc.Client {
 
   $grpc.ResponseFuture<$1.OutboundInfo> probeSelectedRoute($1.UrlTestRequest request, {$grpc.CallOptions? options}) {
     return $createUnaryCall(_$probeSelectedRoute, request, options: options);
+  }
+
+  $grpc.ResponseFuture<$9.DesktopRouteRecoveryStatus> recoverDesktopRoute($9.DesktopRouteRecoveryRequest request, {$grpc.CallOptions? options}) {
+    return $createUnaryCall(_$recoverDesktopRoute, request, options: options);
   }
 
   $grpc.ResponseFuture<$1.SystemProxyStatus> getSystemProxyStatus($2.Empty request, {$grpc.CallOptions? options}) {
@@ -292,6 +301,13 @@ abstract class CoreServiceBase extends $grpc.Service {
         false,
         ($core.List<$core.int> value) => $1.UrlTestRequest.fromBuffer(value),
         ($1.OutboundInfo value) => value.writeToBuffer()));
+    $addMethod($grpc.ServiceMethod<$9.DesktopRouteRecoveryRequest, $9.DesktopRouteRecoveryStatus>(
+        'RecoverDesktopRoute',
+        recoverDesktopRoute_Pre,
+        false,
+        false,
+        ($core.List<$core.int> value) => $9.DesktopRouteRecoveryRequest.fromBuffer(value),
+        ($9.DesktopRouteRecoveryStatus value) => value.writeToBuffer()));
     $addMethod($grpc.ServiceMethod<$2.Empty, $1.SystemProxyStatus>(
         'GetSystemProxyStatus',
         getSystemProxyStatus_Pre,
@@ -382,6 +398,10 @@ abstract class CoreServiceBase extends $grpc.Service {
     return probeSelectedRoute(call, await request);
   }
 
+  $async.Future<$9.DesktopRouteRecoveryStatus> recoverDesktopRoute_Pre($grpc.ServiceCall call, $async.Future<$9.DesktopRouteRecoveryRequest> request) async {
+    return recoverDesktopRoute(call, await request);
+  }
+
   $async.Future<$1.SystemProxyStatus> getSystemProxyStatus_Pre($grpc.ServiceCall call, $async.Future<$2.Empty> request) async {
     return getSystemProxyStatus(call, await request);
   }
@@ -413,6 +433,7 @@ abstract class CoreServiceBase extends $grpc.Service {
   $async.Future<$2.Response> selectOutbound($grpc.ServiceCall call, $1.SelectOutboundRequest request);
   $async.Future<$2.Response> urlTest($grpc.ServiceCall call, $1.UrlTestRequest request);
   $async.Future<$1.OutboundInfo> probeSelectedRoute($grpc.ServiceCall call, $1.UrlTestRequest request);
+  $async.Future<$9.DesktopRouteRecoveryStatus> recoverDesktopRoute($grpc.ServiceCall call, $9.DesktopRouteRecoveryRequest request);
   $async.Future<$1.SystemProxyStatus> getSystemProxyStatus($grpc.ServiceCall call, $2.Empty request);
   $async.Future<$2.Response> setSystemProxyEnabled($grpc.ServiceCall call, $1.SetSystemProxyEnabledRequest request);
   $async.Stream<$1.LogMessage> logListener($grpc.ServiceCall call, $2.Empty request);

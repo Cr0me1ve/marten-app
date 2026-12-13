@@ -7,22 +7,22 @@ import org.junit.Test
 
 class CompactCpuProfileTest {
     @Test
-    fun `decodes repeated compact samples into leaf first flat and inclusive symbols`() {
-        val trace = trace(
-            names = listOf(1L to "package:features/home.dart::buildHome", 2L to "HomePage.paint"),
-            frames = listOf(11L to 1L, 12L to 2L),
-            stacks = listOf(21L to listOf(11L, 12L)),
-            samples = listOf(21L, 21L),
-        )
-
-        val summary = decodePerfettoCpuSamples(trace, periodUs = 20_000)
-
-        assertEquals(2, summary.samples)
-        assertEquals(0, summary.unknownSamples)
-        assertTrue(summary.text.contains("period_us=20000 unresolved_leaf_samples=0 format=compact_perfetto"))
-        assertTrue(summary.text.contains("FUNCTION flat_samples=2 inclusive_samples=2 symbol=HomePage::paint"))
-        assertTrue(summary.text.contains("FUNCTION flat_samples=0 inclusive_samples=2 symbol=package:features/home::dart::buildHome"))
-        assertTrue(summary.text.contains("frames=HomePage::paint <- package:features/home::dart::buildHome"))
+    fun `sample aggregation preserves leaf first order and recursive inclusive counts`() {
+        for (sampleCount in listOf(1, 2, 5)) {
+            val profile = trace(
+                names = listOf(1L to "package:features/home.dart::buildHome", 2L to "HomePage.paint"),
+                frames = listOf(11L to 1L, 12L to 2L),
+                stacks = listOf(21L to listOf(11L, 11L, 12L)),
+                samples = List(sampleCount) { 21L },
+            )
+            val summary = decodePerfettoCpuSamples(profile, periodUs = 20_000)
+            assertEquals(sampleCount, summary.samples)
+            assertEquals(0, summary.unknownSamples)
+            assertTrue(summary.text.contains("period_us=20000 unresolved_leaf_samples=0 format=compact_perfetto"))
+            assertTrue(summary.text.contains("FUNCTION flat_samples=$sampleCount inclusive_samples=$sampleCount symbol=HomePage::paint"))
+            assertTrue(summary.text.contains("FUNCTION flat_samples=0 inclusive_samples=$sampleCount symbol=package:features/home::dart::buildHome"))
+            assertTrue(summary.text.contains("frames=HomePage::paint <- package:features/home::dart::buildHome"))
+        }
     }
 
     @Test
@@ -45,9 +45,30 @@ class CompactCpuProfileTest {
     }
 
     @Test
-    fun `rejects malformed protobuf and oversized trace`() {
-        assertTrue(runCatching { decodePerfettoCpuSamples(byteArrayOf(0x0a, 0x05, 0x01), 1) }.isFailure)
-        assertTrue(runCatching { decodePerfettoCpuSamples(ByteArray(8 * 1024 * 1024 + 1), 1) }.isFailure)
+    fun `missing stack and empty capture retain explicit coverage categories`() {
+        val missing = decodePerfettoCpuSamples(trace(emptyList(), emptyList(), emptyList(), listOf(901L, 901L)), 1_000)
+        assertEquals(2, missing.samples)
+        assertEquals(2, missing.unknownSamples)
+        assertTrue(missing.text.contains("unresolved_leaf_samples=2"))
+        assertTrue(missing.text.contains("unknown_frame"))
+        assertFalse(missing.text.contains("901"))
+        val empty = decodePerfettoCpuSamples(byteArrayOf(), 1_000)
+        assertEquals(0, empty.samples)
+        assertTrue(empty.text.contains("outcome=no_samples"))
+    }
+
+    @Test
+    fun `rejects malformed protobuf wire records and oversized trace`() {
+        val malformed = listOf(
+            byteArrayOf(0x0a, 0x05, 0x01), // Truncated length-delimited field.
+            byteArrayOf(0x00), // Invalid zero field number.
+            byteArrayOf(0x09, 0x01), // Truncated fixed-width field.
+            ByteArray(11) { 0x80.toByte() }, // Unterminated varint.
+            ByteArray(8 * 1024 * 1024 + 1),
+        )
+        malformed.forEachIndexed { index, bytes ->
+            assertTrue("invalid compact profile $index must fail closed", runCatching { decodePerfettoCpuSamples(bytes, 1) }.isFailure)
+        }
     }
 
     private fun trace(

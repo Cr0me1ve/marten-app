@@ -12,41 +12,38 @@ class _CapturingPrinter extends LoggyPrinter {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('debug core logs are forwarded in debug build', () {
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.debug, debugBuild: true), isTrue);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.info, debugBuild: true), isTrue);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.warning, debugBuild: true), isTrue);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.error, debugBuild: true), isTrue);
-  });
+  for (final scenario in <({LogLevel level, bool debugBuild, bool forward})>[
+    (level: LogLevel.debug, debugBuild: true, forward: true),
+    (level: LogLevel.info, debugBuild: true, forward: true),
+    (level: LogLevel.warning, debugBuild: true, forward: true),
+    (level: LogLevel.error, debugBuild: true, forward: true),
+    (level: LogLevel.debug, debugBuild: false, forward: false),
+    (level: LogLevel.info, debugBuild: false, forward: false),
+    (level: LogLevel.warning, debugBuild: false, forward: true),
+    (level: LogLevel.error, debugBuild: false, forward: true),
+  ]) {
+    test(
+      '${scenario.debugBuild ? 'debug' : 'release'} core forwarding for ${scenario.level.name}',
+      () => expect(
+        shouldForwardCoreLogToDiagnosticPrinters(scenario.level, debugBuild: scenario.debugBuild),
+        scenario.forward,
+      ),
+    );
+  }
 
-  test('release build forwards only warning and error core logs', () {
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.debug, debugBuild: false), isFalse);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.info, debugBuild: false), isFalse);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.warning, debugBuild: false), isTrue);
-    expect(shouldForwardCoreLogToDiagnosticPrinters(LogLevel.error, debugBuild: false), isTrue);
-  });
-
-  test('onCoreLog forwards to console and non-app diagnostic printers', () {
+  test('onCoreLog keeps the persisted core line in console and crash diagnostics only', () {
     final console = _CapturingPrinter();
     final appLog = _CapturingPrinter();
     final diagnostic = _CapturingPrinter();
-    final controller = LoggerController(console, {
-      'app': appLog,
-      'diagnostic': diagnostic,
-    });
+    final controller = LoggerController(console, {'app': appLog, 'diagnostic': diagnostic});
 
-    controller.onCoreLog(
-      LogRecord(
-        LogLevel.warning,
-        'core warning should be visible to diagnostics',
-        'test',
-      ),
-    );
+    controller.onCoreLog(LogRecord(LogLevel.warning, 'core warning should be visible to diagnostics', 'test'));
 
     expect(console.records, hasLength(1));
     expect(console.records.single.message, 'core warning should be visible to diagnostics');
     expect(appLog.records, isEmpty);
     expect(diagnostic.records, hasLength(1));
     expect(diagnostic.records.single.message, 'core warning should be visible to diagnostics');
+    expect(diagnostic.records.single.loggerName, 'test');
   });
 }

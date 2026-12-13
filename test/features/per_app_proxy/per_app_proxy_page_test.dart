@@ -1,9 +1,53 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:marten/core/localization/translations.dart';
+import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/features/per_app_proxy/data/installed_app_catalog.dart';
+import 'package:marten/features/per_app_proxy/model/app_package_info.dart';
+import 'package:marten/features/per_app_proxy/model/per_app_proxy_mode.dart';
+import 'package:marten/features/per_app_proxy/model/pkg_flag.dart';
+import 'package:marten/features/per_app_proxy/overview/per_app_proxy_notifier.dart';
+import 'package:marten/features/per_app_proxy/overview/per_app_proxy_page.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('installed app icon cache coalesces requests and reuses revisited icons', () async {
+    const channel = MethodChannel('app.marten.client/platform');
+    final response = Completer<Uint8List?>();
+    var iconRequests = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) {
+      expect(call.method, 'get_package_icon');
+      expect(call.arguments, {'packageName': 'com.example.icon'});
+      iconRequests++;
+      return response.future;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    });
+
+    final cache = InstalledAppIconCache();
+    final firstRequest = cache.load('com.example.icon');
+    final concurrentRequest = cache.load('com.example.icon');
+    await Future<void>.delayed(Duration.zero);
+    expect(iconRequests, 1, reason: 'rows requesting one icon concurrently share the channel fetch');
+
+    final icon = Uint8List.fromList([1, 2, 3]);
+    response.complete(icon);
+    expect(await firstRequest, orderedEquals(icon));
+    expect(await concurrentRequest, orderedEquals(icon));
+    expect(await cache.load('com.example.icon'), orderedEquals(icon));
+    expect(iconRequests, 1, reason: 'a revisited row uses its cached icon');
+  });
+
   test('split tunneling localization strings are explicit for en and ru source locales', () {
     final en = _localeSource('en');
     final ru = _localeSource('ru');
@@ -65,21 +109,120 @@ void main() {
     );
   });
 
-  test('per-app apps lists are loaded lazily and the hidden-system result is cached', () {
-    final source = File('lib/features/per_app_proxy/overview/per_app_proxy_page.dart').readAsStringSync();
-
-    expect(source, contains('final allAppsFuture = useMemoized(() => getApps(false));'));
-    expect(source, contains('final hiddenAppsFuture = useState<Future<Set<AppPackageInfo>>?>(null);'));
-    expect(source, contains('final asyncAppsHideSys = useFuture(hiddenAppsFuture.value);'));
-    expect(source, isNot(contains('useMemoized(() => getApps(true))')));
-
-    final toggle = _bodyOf(source, 'onSelected: (value)');
-    expect(toggle, contains('if (value && hiddenAppsFuture.value == null)'));
-    expect(toggle, contains('hiddenAppsFuture.value = getApps(true);'));
-    expect(
-      toggle.indexOf('hiddenAppsFuture.value = getApps(true);'),
-      lessThan(toggle.indexOf('hideSystemApps.value = value;')),
+  test('app visibility defaults to launcher apps and opts into system and non-launcher apps', () {
+    const launcher = AppPackageInfo(
+      packageName: 'com.example.launcher',
+      name: 'Launcher',
+      isSystemApp: false,
+      hasLauncher: true,
     );
+    const systemLauncher = AppPackageInfo(
+      packageName: 'com.example.system',
+      name: 'System app',
+      isSystemApp: true,
+      hasLauncher: true,
+    );
+    const nonLauncher = AppPackageInfo(
+      packageName: 'com.example.service',
+      name: 'Background service',
+      isSystemApp: false,
+      hasLauncher: false,
+    );
+
+    expect(launcher.isVisible(showAll: false), isTrue);
+    expect(systemLauncher.isVisible(showAll: false), isFalse);
+    expect(nonLauncher.isVisible(showAll: false), isFalse);
+    expect(systemLauncher.isVisible(showAll: true), isTrue);
+    expect(nonLauncher.isVisible(showAll: true), isTrue);
+  });
+
+  testWidgets('visibility toggle preserves search and selection while reusing metadata and loading row icons lazily', (
+    tester,
+  ) async {
+    const channel = MethodChannel('app.marten.client/platform');
+    const installedApps = [
+      {'package-name': 'com.example.selected', 'name': 'Selected app', 'is-system-app': false, 'has-launcher': true},
+      {'package-name': 'com.example.system', 'name': 'System utility', 'is-system-app': true, 'has-launcher': true},
+      {'package-name': 'com.example.service', 'name': 'Hidden service', 'is-system-app': false, 'has-launcher': false},
+    ];
+    final iconBytes = Uint8List.fromList(
+      base64.decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvS4AAAAASUVORK5CYII='),
+    );
+    final methodCalls = <MethodCall>[];
+    final iconPackages = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      methodCalls.add(call);
+      switch (call.method) {
+        case 'get_installed_packages':
+          return jsonEncode(installedApps);
+        case 'get_package_icon':
+          final arguments = call.arguments as Map<Object?, Object?>;
+          final packageName = arguments['packageName']! as String;
+          iconPackages.add(packageName);
+          return iconBytes;
+        default:
+          throw MissingPluginException('unexpected platform method: ${call.method}');
+      }
+    });
+
+    SharedPreferences.setMockInitialValues({'per_app_proxy_mode': 'exclude'});
+    final preferences = await SharedPreferences.getInstance();
+    final container = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWith((_) => Future.value(preferences)),
+        translationsProvider.overrideWith((_) => Translations()),
+        PerAppProxyProvider(
+          AppProxyMode.exclude,
+        ).overrideWith(() => _FixedPerAppProxyNotifier({'com.example.selected': PkgFlag.userSelection.value})),
+      ],
+    );
+    await container.read(sharedPreferencesProvider.future);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+      container.dispose();
+    });
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: PerAppProxyPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Selected app'), findsOneWidget);
+    expect(find.text('System utility'), findsNothing);
+    expect(find.text('Hidden service'), findsNothing);
+    expect(iconPackages, ['com.example.selected']);
+    expect(methodCalls.where((call) => call.method == 'get_installed_packages'), hasLength(1));
+    expect(await container.read(installedAppCatalogProvider.future), hasLength(installedApps.length));
+    expect(methodCalls.where((call) => call.method == 'get_installed_packages'), hasLength(1));
+
+    await tester.tap(find.byIcon(FluentIcons.search_24_regular));
+    await tester.pumpAndSettle();
+    final searchField = find.byType(TextFormField);
+    await tester.enterText(searchField, 'System utility');
+    await tester.pumpAndSettle();
+    final systemRow = find.byKey(const ValueKey('com.example.system'));
+    expect(systemRow, findsNothing);
+
+    await tester.tap(find.byType(ChoiceChip));
+    await tester.pumpAndSettle();
+    expect(systemRow, findsOneWidget);
+    expect(iconPackages, contains('com.example.system'));
+    expect(
+      find.text('Hidden service'),
+      findsNothing,
+      reason: 'the search query remains applied after widening visibility',
+    );
+
+    await tester.enterText(searchField, '');
+    await tester.pumpAndSettle();
+    final selectedTile = find.ancestor(of: find.text('Selected app'), matching: find.byType(CheckboxListTile));
+    expect(tester.widget<CheckboxListTile>(selectedTile).value, isTrue);
+    expect(find.text('Hidden service'), findsOneWidget);
+    expect(iconPackages, contains('com.example.service'));
+    expect(methodCalls.where((call) => call.method == 'get_installed_packages'), hasLength(1));
   });
 
   test('per-app proxy page shows a visible current-mode summary', () {
@@ -133,29 +276,19 @@ String _valueAt(Map<String, Object?> source, List<String> keys) {
   return cursor;
 }
 
-String _bodyOf(String source, String marker) {
-  final start = source.indexOf(marker);
-  expect(start, isNonNegative, reason: 'missing $marker');
-  final openingBrace = source.indexOf('{', start);
-  expect(openingBrace, isNonNegative, reason: 'missing callback body for $marker');
-
-  var depth = 0;
-  for (var index = openingBrace; index < source.length; index++) {
-    switch (source[index]) {
-      case '{':
-        depth++;
-      case '}':
-        depth--;
-        if (depth == 0) return source.substring(openingBrace, index + 1);
-    }
-  }
-  fail('unterminated callback body for $marker');
-}
-
 String _bodyBetween(String source, String startMarker, String endMarker) {
   final start = source.indexOf(startMarker);
   expect(start, isNonNegative, reason: 'missing body start marker $startMarker');
   final end = source.indexOf(endMarker, start + startMarker.length);
   expect(end, isNonNegative, reason: 'missing body end marker $endMarker');
   return source.substring(start, end);
+}
+
+class _FixedPerAppProxyNotifier extends PerAppProxy {
+  _FixedPerAppProxyNotifier(this.packages);
+
+  final Map<String, int> packages;
+
+  @override
+  Stream<Map<String, int>> build(AppProxyMode? mode) => Stream.value(packages);
 }

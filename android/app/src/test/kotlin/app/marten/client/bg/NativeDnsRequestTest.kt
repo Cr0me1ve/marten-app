@@ -15,44 +15,11 @@ import org.junit.Test
 class NativeDnsRequestTest {
     @Test
     fun `native cancellation releases request whose resolver never calls back`() {
-        val registered = CountDownLatch(1)
-        val submitted = CountDownLatch(1)
-        val cancelNative = AtomicReference<(() -> Unit)?>(null)
-        val cancelRequestCount = AtomicInteger()
-        val executor = Executors.newSingleThreadExecutor()
-        try {
-            val result = executor.submit<Throwable?> {
-                try {
-                    runNativeDnsRequest(
-                        registerCancellation = { cancel ->
-                            cancelNative.set(cancel)
-                            registered.countDown()
-                        },
-                    ) {
-                        awaitNativeDnsAnswer<String>(
-                            cancelRequest = { cancelRequestCount.incrementAndGet() },
-                            submit = {
-                                // Android resolver never invokes this callback.
-                                submitted.countDown()
-                            },
-                        )
-                    }
-                    null
-                } catch (error: Throwable) {
-                    error
-                }
-            }
-
-            assertTrue("native cancellation hook was not registered", registered.await(1, TimeUnit.SECONDS))
-            assertTrue("DNS request was not submitted", submitted.await(1, TimeUnit.SECONDS))
-            assertNotNull(cancelNative.get())
-            cancelNative.get()!!.invoke()
-
-            val error = result.get(1, TimeUnit.SECONDS)
-            assertTrue("request should finish as cancelled, got $error", error is CancellationException)
-            assertEquals("pending resolver request must be cancelled exactly once", 1, cancelRequestCount.get())
-        } finally {
-            executor.shutdownNow()
+        PendingDns().use { request ->
+            request.awaitSubmission()
+            request.cancel()
+            assertTrue(request.outcome() is CancellationException)
+            assertEquals("pending resolver must be cancelled exactly once", 1, request.cancellations.get())
         }
     }
 
@@ -143,43 +110,16 @@ class NativeDnsRequestTest {
     }
 
     @Test
-    fun `late resolver callback after cancellation is ignored`() {
-        val registered = CountDownLatch(1)
-        val cancelNative = AtomicReference<(() -> Unit)?>(null)
-        val callback = AtomicReference<((Result<String>) -> Unit)?>(null)
-        val cancelRequestCount = AtomicInteger()
-        val executor = Executors.newSingleThreadExecutor()
-        try {
-            val result = executor.submit<Throwable?> {
-                try {
-                    runNativeDnsRequest(
-                        registerCancellation = { cancel ->
-                            cancelNative.set(cancel)
-                            registered.countDown()
-                        },
-                    ) {
-                        awaitNativeDnsAnswer(
-                            cancelRequest = { cancelRequestCount.incrementAndGet() },
-                            submit = { callback.set(it) },
-                        )
-                    }
-                    null
-                } catch (error: Throwable) {
-                    error
-                }
-            }
-
-            assertTrue("native cancellation hook was not registered", registered.await(1, TimeUnit.SECONDS))
-            waitUntilCallbackStored(callback)
-            cancelNative.get()!!.invoke()
-            val error = result.get(1, TimeUnit.SECONDS)
-            assertTrue("request should finish as cancelled, got $error", error is CancellationException)
-
-            callback.get()!!.invoke(Result.success("too late"))
-            callback.get()!!.invoke(Result.failure(IllegalStateException("late resolver error")))
-            assertEquals(1, cancelRequestCount.get())
-        } finally {
-            executor.shutdownNow()
+    fun `late resolver callbacks and repeated cancellation cannot complete a retired request again`() {
+        PendingDns().use { request ->
+            request.awaitSubmission()
+            repeat(2) { request.cancel() }
+            val outcome = request.outcome()
+            assertTrue(outcome is CancellationException)
+            request.answer(Result.success("too late"))
+            request.answer(Result.failure(IllegalStateException("late resolver error")))
+            assertEquals(1, request.cancellations.get())
+            assertTrue("the completed outcome is stable", request.outcome() === outcome)
         }
     }
 
@@ -231,69 +171,79 @@ class NativeDnsRequestTest {
 
     @Test
     fun `answer racing native cancellation completes once and stays bounded`() {
-        repeat(20) { iteration ->
-            val registered = CountDownLatch(1)
-            val submitted = CountDownLatch(1)
-            val startRace = CountDownLatch(1)
-            val cancelNative = AtomicReference<(() -> Unit)?>(null)
-            val callback = AtomicReference<((Result<String>) -> Unit)?>(null)
-            val cancelRequestCount = AtomicInteger()
-            val worker = Executors.newSingleThreadExecutor()
-            val racers = Executors.newFixedThreadPool(2)
-            try {
-                val result = worker.submit<Any?> {
-                    try {
-                        runNativeDnsRequest(
-                            registerCancellation = { cancel ->
-                                cancelNative.set(cancel)
-                                registered.countDown()
-                            },
-                        ) {
-                            awaitNativeDnsAnswer<String>(
-                                cancelRequest = { cancelRequestCount.incrementAndGet() },
-                                submit = {
-                                    callback.set(it)
-                                    submitted.countDown()
-                                },
-                            )
-                        }
-                    } catch (error: Throwable) {
-                        error
-                    }
+        val racers = Executors.newFixedThreadPool(2)
+        try {
+            repeat(20) { iteration ->
+                PendingDns().use { request ->
+                    request.awaitSubmission()
+                    val start = CountDownLatch(1)
+                    val cancelled = racers.submit { start.await(); request.cancel() }
+                    val answered = racers.submit { start.await(); request.answer(Result.success("answer")) }
+                    start.countDown()
+                    cancelled.get(2, TimeUnit.SECONDS)
+                    answered.get(2, TimeUnit.SECONDS)
+                    val outcome = request.outcome()
+                    assertTrue("iteration $iteration: unexpected outcome $outcome", outcome == "answer" || outcome is CancellationException)
+                    assertTrue("iteration $iteration: duplicate cancellation", request.cancellations.get() in 0..1)
+                    request.answer(Result.success("late duplicate"))
+                    request.answer(Result.failure(IllegalStateException("late duplicate error")))
+                    assertEquals(outcome, request.outcome())
                 }
-
-                assertTrue("iteration $iteration: cancellation hook was not registered", registered.await(1, TimeUnit.SECONDS))
-                assertTrue("iteration $iteration: DNS request was not submitted", submitted.await(1, TimeUnit.SECONDS))
-                val cancelTask = racers.submit { startRace.await(); cancelNative.get()!!.invoke() }
-                val answerTask = racers.submit { startRace.await(); callback.get()!!.invoke(Result.success("answer")) }
-                startRace.countDown()
-                cancelTask.get(1, TimeUnit.SECONDS)
-                answerTask.get(1, TimeUnit.SECONDS)
-
-                val outcome = result.get(1, TimeUnit.SECONDS)
-                assertTrue(
-                    "iteration $iteration: result must be either the answer or cancellation, got $outcome",
-                    outcome == "answer" || outcome is CancellationException,
-                )
-                assertTrue(
-                    "iteration $iteration: request cancellation may run at most once",
-                    cancelRequestCount.get() in 0..1,
-                )
-                callback.get()!!.invoke(Result.success("late duplicate"))
-                callback.get()!!.invoke(Result.failure(IllegalStateException("late duplicate error")))
-            } finally {
-                worker.shutdownNow()
-                racers.shutdownNow()
             }
+        } finally {
+            racers.shutdownNow()
+            assertTrue(racers.awaitTermination(2, TimeUnit.SECONDS))
         }
     }
 
-    private fun waitUntilCallbackStored(callback: AtomicReference<((Result<String>) -> Unit)?>) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
-        while (callback.get() == null && System.nanoTime() < deadline) {
-            Thread.yield()
+    @Test
+    fun `first resolver failure is preserved when later success arrives`() {
+        val expected = IllegalStateException("resolver failed")
+        val actual = captureFailure {
+            runNativeDnsRequest(registerCancellation = {}) {
+                awaitNativeDnsAnswer<String>(cancelRequest = {}, submit = { callback ->
+                    callback(Result.failure(expected))
+                    callback(Result.success("late success"))
+                })
+            }
         }
-        assertNotNull("resolver callback was not installed", callback.get())
+        assertEquals("later success must not replace the resolver failure", expected.javaClass, actual.javaClass)
+        assertEquals(expected.message, actual.message)
+    }
+
+    private class PendingDns : AutoCloseable {
+        val cancellations = AtomicInteger()
+        private val submitted = CountDownLatch(1)
+        private val cancellation = AtomicReference<(() -> Unit)?>(null)
+        private val callback = AtomicReference<((Result<String>) -> Unit)?>(null)
+        private val worker = Executors.newSingleThreadExecutor()
+        private val result = worker.submit<Any?> {
+            try {
+                runNativeDnsRequest(registerCancellation = cancellation::set) {
+                    awaitNativeDnsAnswer<String>(
+                        cancelRequest = { cancellations.incrementAndGet() },
+                        submit = { callback.set(it); submitted.countDown() },
+                    )
+                }
+            } catch (error: Throwable) {
+                error
+            }
+        }
+
+        fun awaitSubmission() {
+            assertTrue("DNS request was not submitted", submitted.await(2, TimeUnit.SECONDS))
+            assertNotNull("native cancellation hook was not registered", cancellation.get())
+        }
+
+        fun cancel() = checkNotNull(cancellation.get()).invoke()
+        fun answer(value: Result<String>) = checkNotNull(callback.get()).invoke(value)
+        fun outcome(): Any? = result.get(2, TimeUnit.SECONDS)
+
+        override fun close() {
+            cancellation.get()?.invoke()
+            worker.shutdownNow()
+            assertTrue("native DNS worker did not terminate", worker.awaitTermination(2, TimeUnit.SECONDS))
+        }
     }
 
     private fun captureFailure(block: () -> Unit): Throwable {

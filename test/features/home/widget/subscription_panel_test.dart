@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/localization/translations.dart';
+import 'package:marten/features/connection/data/explicit_route_choice.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
@@ -32,9 +34,27 @@ void main() {
   });
 
   final baseOutbounds = [
-    const LocalOutbound(tag: 'Alpha', type: 'vless', server: 'alpha.example', serverPort: 443),
-    const LocalOutbound(tag: 'Beta', type: 'hysteria2', server: 'beta.example', serverPort: 443),
-    const LocalOutbound(tag: 'Gamma', type: 'wireguard', server: 'gamma.example', serverPort: 51820),
+    const LocalOutbound(
+      tag: 'Alpha',
+      type: 'vless',
+      server: 'alpha.example',
+      serverPort: 443,
+      selectionIdentity: 'fixture-alpha-security',
+    ),
+    const LocalOutbound(
+      tag: 'Beta',
+      type: 'hysteria2',
+      server: 'beta.example',
+      serverPort: 443,
+      selectionIdentity: 'fixture-beta-security',
+    ),
+    const LocalOutbound(
+      tag: 'Gamma',
+      type: 'wireguard',
+      server: 'gamma.example',
+      serverPort: 51820,
+      selectionIdentity: 'fixture-gamma-security',
+    ),
   ];
 
   final baseProfiles = [
@@ -60,6 +80,7 @@ void main() {
 
   testWidgets('disconnected panel раскрывает все server-строки и выделяет первую', (tester) async {
     final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
 
     await _pumpPanel(
       tester,
@@ -81,12 +102,11 @@ void main() {
     expect(_serverMaterial(tester, baseOutbounds[0].tag).color, _selectedServerColor);
     expect(_serverMaterial(tester, baseOutbounds[1].tag).color, Colors.transparent);
     expect(_serverMaterial(tester, baseOutbounds[2].tag).color, Colors.transparent);
-
-    profileState.dispose();
   });
 
   testWidgets('disconnected переключает выбранный server и оставляет единственный активный', (tester) async {
     final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
 
     await _pumpPanel(
       tester,
@@ -101,8 +121,37 @@ void main() {
     expect(_serverMaterial(tester, baseOutbounds[1].tag).color, _selectedServerColor);
     expect(_serverMaterial(tester, baseOutbounds[0].tag).color, Colors.transparent);
     expect(_serverMaterial(tester, baseOutbounds[2].tag).color, Colors.transparent);
+  });
 
-    profileState.dispose();
+  testWidgets('server-row gesture waits for explicit route acceptance before changing selection', (tester) async {
+    final profileState = _ProfileSwitchHarness(baseProfiles.take(1).toList());
+    _addPanelTearDown(tester, profileState.dispose);
+    final routeChoices = <String>[];
+    var accepted = false;
+
+    await _pumpPanel(
+      tester,
+      connectionStatus: const Disconnected(),
+      outbounds: baseOutbounds,
+      profileState: profileState,
+      explicitRouteChoice: (profileId, tag) async {
+        routeChoices.add('$profileId:$tag');
+        return accepted;
+      },
+    );
+
+    await tester.tap(_serverRow(tester, baseOutbounds[1].tag));
+    await tester.pumpAndSettle();
+    expect(routeChoices, ['active-profile-id:Beta']);
+    expect(_serverMaterial(tester, baseOutbounds[0].tag).color, _selectedServerColor);
+    expect(_serverMaterial(tester, baseOutbounds[1].tag).color, Colors.transparent);
+
+    accepted = true;
+    await tester.tap(_serverRow(tester, baseOutbounds[1].tag));
+    await tester.pumpAndSettle();
+    expect(routeChoices, ['active-profile-id:Beta', 'active-profile-id:Beta']);
+    expect(_serverMaterial(tester, baseOutbounds[1].tag).color, _selectedServerColor);
+    expect(_serverMaterial(tester, baseOutbounds[0].tag).color, Colors.transparent);
   });
 
   testWidgets('при большом textScaler не возникает RenderFlex overflow и год в обновлении не показывается', (
@@ -116,6 +165,7 @@ void main() {
       lastUpdate: DateTime(2026, 8, 7, 10, 18),
     );
     final profileState = _ProfileSwitchHarness([remoteProfile]);
+    _addPanelTearDown(tester, profileState.dispose);
     final now = DateTime.now();
     final expectedDateText = remoteProfile.lastUpdate.formatSubscriptionUpdate(now: now);
 
@@ -162,14 +212,13 @@ void main() {
 
     expect(tester.takeException(), isNull, reason: 'large textScaler must not emit RenderFlex overflow');
     expect(find.text('Profile With Larger Text'), findsOneWidget);
-
-    profileState.dispose();
   });
 
   testWidgets('outbound storage errors keep the last visible server without exposing technical details', (
     tester,
   ) async {
     final profileState = _ProfileSwitchHarness(baseProfiles.take(1).toList());
+    _addPanelTearDown(tester, profileState.dispose);
     final outboundsHarness = _OutboundsHarness(baseOutbounds.take(1).toList());
 
     await _pumpPanel(
@@ -189,7 +238,6 @@ void main() {
 
     expect(find.text('Alpha'), findsOneWidget);
     expect(find.textContaining('MARTEN_STORAGE_INTERNAL_PATH'), findsNothing);
-    profileState.dispose();
   });
 
   testWidgets('non-disconnected phases show only the current selected server in a compact panel', (tester) async {
@@ -201,7 +249,12 @@ void main() {
       lastUpdate: DateTime.utc(2026, 8, 7),
     );
     final profileState = _ProfileSwitchHarness([remoteProfile]);
+    _addPanelTearDown(tester, profileState.dispose);
     final transition = _ConnectionStateHarness(const Connected());
+    addTearDown(() async {
+      await _unmountPanel(tester);
+      await transition.dispose();
+    });
     const selectedTag = 'Alpha';
 
     await _pumpPanel(
@@ -231,14 +284,40 @@ void main() {
       }
       expect(_panelHeight(tester, profileState.activeProfile.id), closeTo(compactHeight, 1));
     }
+  });
 
-    transition.dispose();
-    profileState.dispose();
+  testWidgets('Connected exposes only the active server and disables server selection', (tester) async {
+    final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
+    const selectedTag = 'Beta';
+
+    await _pumpPanel(
+      tester,
+      connectionStatus: const Connected(),
+      outbounds: baseOutbounds,
+      profileState: profileState,
+      proxiesOverview: _connectedOverview(baseOutbounds, selectedTag: selectedTag),
+    );
+
+    final selectedRow = _serverRow(tester, selectedTag);
+    expect(find.text(selectedTag), findsOneWidget);
+    expect(find.text('Alpha'), findsNothing);
+    expect(find.text('Gamma'), findsNothing);
+    expect(tester.widget<InkWell>(selectedRow).onTap, isNull);
+
+    await tester.tap(selectedRow);
+    await tester.pump();
+
+    final context = tester.element(find.byType(SubscriptionPanel));
+    final container = ProviderScope.containerOf(context);
+    expect(container.read(selectedProxyByProfileProvider), isEmpty);
+    expect(container.read(pendingProxySelectionProvider), isNull);
   });
 
   testWidgets('disconnected panel height follows actual server count and caps at the viewport maximum', (tester) async {
     const viewportSize = Size(400, 1000);
     final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
     final oneServer = [baseOutbounds.first];
     final refreshedServers = _outbounds('Refreshed', 18);
     final outboundsHarness = _OutboundsHarness(oneServer);
@@ -277,8 +356,6 @@ void main() {
     expect(threeServerHeight, lessThan(refreshedHeight));
     expect(refreshedHeight, lessThanOrEqualTo(560));
     expect(tester.takeException(), isNull, reason: 'a refreshed server count must settle without overflow');
-
-    profileState.dispose();
   });
 
   testWidgets('быстрый ping в профиль A, быстрый switch на B и ping B изолируют состояние индикаторов', (tester) async {
@@ -286,6 +363,7 @@ void main() {
     final profileA = twoProfiles[0];
     final profileB = twoProfiles[1];
     final profileState = _ProfileSwitchHarness(twoProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
     final pingHarness = _LocalPingTestHarness();
     final pingNotifier = _DeterministicPingNotifier(pingHarness);
 
@@ -297,9 +375,23 @@ void main() {
         profileState: profileState,
         outboundsByProfile: {
           profileA.id: [
-            const LocalOutbound(tag: 'Shared', type: 'shadowtls', server: 'alpha.example', serverPort: 443),
+            const LocalOutbound(
+              tag: 'Shared',
+              type: 'shadowtls',
+              server: 'alpha.example',
+              serverPort: 443,
+              selectionIdentity: 'fixture-profile-a-security',
+            ),
           ],
-          profileB.id: [const LocalOutbound(tag: 'Shared', type: 'shadowtls', server: 'beta.example', serverPort: 443)],
+          profileB.id: [
+            const LocalOutbound(
+              tag: 'Shared',
+              type: 'shadowtls',
+              server: 'beta.example',
+              serverPort: 443,
+              selectionIdentity: 'fixture-profile-b-security',
+            ),
+          ],
         },
         localPingNotifier: pingNotifier,
       );
@@ -348,7 +440,6 @@ void main() {
       expect(container.read(localPingProvider), containsPair(profileA.id, containsPair('Shared', isNotNull)));
       expect(container.read(localPingProvider), containsPair(profileB.id, containsPair('Shared', isNotNull)));
     } finally {
-      profileState.dispose();
       pingHarness.complete(profileA.id, 37);
       pingHarness.complete(profileB.id, 17);
     }
@@ -356,6 +447,7 @@ void main() {
 
   testWidgets('500 servers use a lazy scroll viewport and retain the selected server', (tester) async {
     final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
     final servers = _outbounds('Large server', 500);
     await _pumpPanel(
       tester,
@@ -380,8 +472,6 @@ void main() {
     expect(_serverMaterial(tester, servers[1].tag).color, _selectedServerColor);
 
     expect(tester.takeException(), isNull);
-
-    profileState.dispose();
   });
 
   testWidgets('manual refresh from disconnected keeps the previous list and geometry while its header shows progress', (
@@ -395,6 +485,7 @@ void main() {
       lastUpdate: DateTime.utc(2026, 8, 7),
     );
     final profileState = _ProfileSwitchHarness([remoteProfile]);
+    _addPanelTearDown(tester, profileState.dispose);
     final outboundsHarness = _OutboundsHarness(baseOutbounds);
 
     await _pumpPanel(
@@ -427,14 +518,13 @@ void main() {
     }
     expect(_panelHeight(tester, remoteProfile.id), lessThan(idleHeight - 20));
     expect(tester.takeException(), isNull);
-
-    profileState.dispose();
   });
 
   testWidgets(
     'три профиля: expanded один сверху, collapsed-элементы ниже, клик по collapsed переключает active только при Disconnected',
     (tester) async {
       final profileState = _ProfileSwitchHarness(baseProfiles);
+      _addPanelTearDown(tester, profileState.dispose);
 
       await _pumpPanel(
         tester,
@@ -464,6 +554,11 @@ void main() {
       final activeHeaderY = tester.getTopLeft(find.byKey(activeHeaderKey)).dy;
       expect(tester.getTopLeft(find.byKey(collapsedHeaderKeyB)).dy > activeHeaderY, isTrue);
       expect(tester.getTopLeft(find.byKey(collapsedHeaderKeyC)).dy > activeHeaderY, isTrue);
+      expect(
+        tester.getTopLeft(find.byKey(collapsedHeaderKeyB)).dy,
+        lessThan(tester.getTopLeft(find.byKey(collapsedHeaderKeyC)).dy),
+        reason: 'inactive subscriptions keep their profile order beneath the single expanded subscription',
+      );
 
       await tester.tap(find.byKey(collapsedHeaderKeyB));
       await tester.pumpAndSettle();
@@ -472,13 +567,12 @@ void main() {
       expect(find.byKey(ValueKey('subscription-profile-${active.id}-expanded')), findsNothing);
       expect(find.byKey(ValueKey('subscription-profile-${active.id}-collapsed')), findsOneWidget);
       expect(find.byKey(ValueKey('subscription-profile-body-${profileB.id}')), findsOneWidget);
-
-      profileState.dispose();
     },
   );
 
   testWidgets('при Connected tap по collapsed профилю не меняет active profile', (tester) async {
     final profileState = _ProfileSwitchHarness(baseProfiles);
+    _addPanelTearDown(tester, profileState.dispose);
 
     await _pumpPanel(
       tester,
@@ -496,8 +590,6 @@ void main() {
 
     expect(find.byKey(ValueKey('subscription-profile-${active.id}-expanded')), findsOneWidget);
     expect(find.byKey(ValueKey('subscription-profile-${nextProfile.id}-expanded')), findsNothing);
-
-    profileState.dispose();
   });
 }
 
@@ -540,6 +632,7 @@ Future<void> _pumpPanel(
   _ConnectionStateHarness? connectionHarness,
   AsyncValue<Unit?>? updateState,
   String? pendingSelection,
+  Future<bool> Function(String profileId, String tag)? explicitRouteChoice,
   _OutboundsHarness? outboundsHarness,
   bool settle = true,
   double textScaleFactor = 1.0,
@@ -556,8 +649,18 @@ Future<void> _pumpPanel(
     activeProfileProvider.overrideWith(() => _FixedActiveProfileNotifier(profileState)),
     profilesNotifierProvider.overrideWith(() => _FixedProfilesNotifier(profileState)),
     translationsProvider.overrideWith((_) => Translations()),
+    explicitRouteChoiceProvider.overrideWith((ref) => explicitRouteChoice ?? ((_, _) async => true)),
     selectedProxyByProfileProvider.overrideWith((_) => _FixedSelectedProxyByProfileNotifier(sharedPreferences)),
-    pendingProxySelectionProvider.overrideWith(() => _FixedPendingProxySelectionNotifier(pendingSelection)),
+    pendingProxySelectionProvider.overrideWith(() {
+      final activeOutbounds = outboundsByProfile?[profileState.activeProfile.id] ?? outbounds;
+      return _FixedPendingProxySelectionNotifier(
+        pendingSelection,
+        profileId: profileState.activeProfile.id,
+        outbounds: activeOutbounds,
+        origin: routeSelectionOrigin(profileState.activeProfile),
+        revision: profileState.activeProfile.revision,
+      );
+    }),
   ];
   for (final profile in profileState.profiles) {
     final profileOutbounds = outboundsByProfile?[profile.id] ?? outbounds;
@@ -606,6 +709,19 @@ Future<void> _pumpPanel(
   }
 }
 
+void _addPanelTearDown(WidgetTester tester, Future<void> Function() disposeHarness) {
+  addTearDown(() async {
+    await _unmountPanel(tester);
+    await disposeHarness();
+  });
+}
+
+Future<void> _unmountPanel(WidgetTester tester) async {
+  if (find.byType(SubscriptionPanel).evaluate().isEmpty) return;
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump();
+}
+
 double _panelHeight(WidgetTester tester, String profileId) {
   final panel = find.ancestor(
     of: find.byKey(ValueKey('subscription-profile-$profileId-expanded')),
@@ -617,7 +733,13 @@ double _panelHeight(WidgetTester tester, String profileId) {
 
 List<LocalOutbound> _outbounds(String prefix, int count) => [
   for (var index = 0; index < count; index++)
-    LocalOutbound(tag: '$prefix ${index + 1}', type: 'vless', server: 'server-$index.example', serverPort: 443),
+    LocalOutbound(
+      tag: '$prefix ${index + 1}',
+      type: 'vless',
+      server: 'server-$index.example',
+      serverPort: 443,
+      selectionIdentity: 'fixture-$prefix-$index-security',
+    ),
 ];
 
 void _invalidateLocalOutbounds(WidgetTester tester, String profileId) {
@@ -657,6 +779,7 @@ class _ProfileSwitchHarness {
 
   final StreamController<List<ProfileEntity>> _profilesController = StreamController<List<ProfileEntity>>.broadcast();
   final StreamController<ProfileEntity?> _activeProfileController = StreamController<ProfileEntity?>.broadcast();
+  Future<void>? _closeFuture;
 
   List<ProfileEntity> get profiles => _profiles;
   ProfileEntity get activeProfile => _activeProfile;
@@ -672,10 +795,8 @@ class _ProfileSwitchHarness {
     _emitCurrent();
   }
 
-  void dispose() {
-    _profilesController.close();
-    _activeProfileController.close();
-  }
+  Future<void> dispose() =>
+      _closeFuture ??= Future.wait<void>([_profilesController.close(), _activeProfileController.close()]);
 
   void _normalizeActiveProfile() {
     _profiles = _profiles
@@ -750,12 +871,27 @@ class _DeterministicPingNotifier extends LocalPingNotifier {
 }
 
 class _FixedPendingProxySelectionNotifier extends PendingProxySelectionNotifier {
-  _FixedPendingProxySelectionNotifier(this.selection);
+  _FixedPendingProxySelectionNotifier(
+    this.selection, {
+    required this.profileId,
+    required this.outbounds,
+    required this.origin,
+    required this.revision,
+  });
 
   final String? selection;
+  final String profileId;
+  final List<LocalOutbound> outbounds;
+  final String? origin;
+  final int revision;
 
   @override
-  String? build() => selection;
+  String? build() {
+    if (selection != null) {
+      selectForOutbounds(profileId, selection!, outbounds, origin: origin, revision: revision);
+    }
+    return selection;
+  }
 }
 
 class _ConnectionStateHarness {
@@ -763,6 +899,7 @@ class _ConnectionStateHarness {
 
   ConnectionStatus _current;
   final _controller = StreamController<ConnectionStatus>.broadcast();
+  Future<void>? _closeFuture;
 
   ConnectionStatus get current => _current;
   Stream<ConnectionStatus> get stream => _controller.stream;
@@ -772,7 +909,7 @@ class _ConnectionStateHarness {
     _controller.add(status);
   }
 
-  void dispose() => _controller.close();
+  Future<void> dispose() => _closeFuture ??= _controller.close();
 }
 
 class _OutboundsHarness {

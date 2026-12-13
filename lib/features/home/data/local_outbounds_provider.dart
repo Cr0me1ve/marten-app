@@ -8,8 +8,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
+import 'package:marten/core/network/windows_vpn_protection.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/features/connection/data/continuity_config.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/profile/data/profile_data_providers.dart';
+import 'package:marten/features/profile/data/profile_mutation_coordinator.dart';
 import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
 import 'package:marten/utils/custom_loggers.dart';
 import 'package:marten/utils/json_content.dart';
@@ -28,6 +32,9 @@ class LocalOutbound {
     this.tunnelPingUrl,
     this.callUrls = const [],
     this.usesTurncoat = false,
+    this.selectionIdentity,
+    this.selectionSourceIdentity,
+    this.selectionAmbiguous = false,
   });
 
   final String tag;
@@ -59,9 +66,54 @@ class LocalOutbound {
   /// True when this visible outbound itself is TURNcoat or routes through a
   /// hidden TURNcoat helper via `detour`.
   final bool usesTurncoat;
+  final String? selectionIdentity;
+  final String? selectionSourceIdentity;
+  final bool selectionAmbiguous;
 }
 
 const _excludedTypes = {'selector', 'urltest', 'dns', 'block', 'direct'};
+
+String? selectionFingerprintForOutbounds(Iterable<LocalOutbound> outbounds, {String? origin}) {
+  final items = outbounds.toList(growable: false);
+  if (items.isEmpty || items.any((item) => item.selectionIdentity == null)) return null;
+  return selectionIdentityDigest([
+    origin,
+    for (final item in items) [item.tag, item.selectionIdentity],
+  ]);
+}
+
+Iterable<String> ambiguousSelectionTags(Iterable<LocalOutbound> outbounds) =>
+    outbounds.where((item) => item.selectionAmbiguous || item.selectionIdentity == null).map((item) => item.tag);
+
+String _selectionSource(LocalOutbound item) =>
+    item.selectionSourceIdentity ?? selectionIdentityDigest({'tag': item.tag});
+
+String? _selectionOrder(Iterable<LocalOutbound> outbounds, String? origin) {
+  final items = outbounds.toList(growable: false);
+  return items.isEmpty ? null : selectionIdentityDigest([origin, for (final item in items) _selectionSource(item)]);
+}
+
+String? _selectionForTag(Iterable<LocalOutbound> outbounds, String? tag, String? origin) {
+  final items = outbounds.toList(growable: false);
+  final selected = items.where((item) => item.tag == tag).toList(growable: false);
+  if (selected.length != 1 || selected.single.selectionIdentity == null) return null;
+  return selectionIdentityDigest([
+    _selectionOrder(items, origin),
+    _selectionSource(selected.single),
+    selected.single.selectionIdentity,
+    tag,
+  ]);
+}
+
+List<LocalOutbound> selectionOutboundsFromConfig(String raw, Iterable<String> tags) {
+  final parsed = parseLocalOutbounds(raw);
+  final byTag = {for (final item in parsed) item.tag: item};
+  return [
+    for (final tag in tags)
+      if (byTag[tag] != null) byTag[tag]!,
+  ];
+}
+
 const _excludedTags = {'direct', 'bypass', 'direct-fragment', 'dns-out', 'block'};
 const _coreSelectableExcludedTypes = {'selector', 'urltest', 'dns', 'block', 'direct', 'custom', 'turncoat'};
 const _tunnelPingPort = 9443;
@@ -72,7 +124,14 @@ final localOutboundsByProfileProvider = FutureProvider.family<List<LocalOutbound
   // a different profile becomes active.
   ref.watch(activeProfileProvider);
   final repo = await ref.watch(profileRepositoryProvider.future);
-  final raw = await repo.getRawConfig(profileId).run().then((e) => e.getOrElse((failure) => throw failure));
+  // macOS Home reads saved servers without waiting for subscription networking,
+  // including a remote repair already running elsewhere. Connect and explicit
+  // refresh retain the normal recovery path; the encrypted local backup remains
+  // available here even when the canonical file needs restoration.
+  final raw = await repo
+      .getRawConfig(profileId, allowRemoteRecovery: kIsWeb || defaultTargetPlatform != TargetPlatform.macOS)
+      .run()
+      .then((e) => e.getOrElse((failure) => throw failure));
   return parseLocalOutboundsResponsively(raw);
 });
 
@@ -134,6 +193,7 @@ List<LocalOutbound> parseLocalOutbounds(String raw) {
     }
 
     final byTag = _outboundsByTag(out);
+    final selection = RouteSelectionSnapshot(parsed);
     final result = <LocalOutbound>[];
     for (final ob in out) {
       if (ob is! Map<String, dynamic>) continue;
@@ -167,6 +227,9 @@ List<LocalOutbound> parseLocalOutbounds(String raw) {
           tunnelPingUrl: info?.tunnelPingUrl ?? tunnelPingUrlForServer(server),
           callUrls: _callUrlsForOutbound(tag, byTag, serverInfo),
           usesTurncoat: _outboundUsesTurncoat(tag, byTag),
+          selectionIdentity: selection.securityIdentity(tag),
+          selectionSourceIdentity: selection.sourceIdentity(tag),
+          selectionAmbiguous: selection.ambiguousTags.contains(tag) || selection.securityIdentity(tag) == null,
         ),
       );
     }
@@ -465,7 +528,7 @@ String? resolveSelectedOutboundTag(Iterable<String> tags, {String? pending, Stri
   return available.first;
 }
 
-String prepareConfigForSelectedOutbound(String raw, String selectedTag) {
+String prepareConfigForSelectedOutbound(String raw, String selectedTag, {String? metadataContent}) {
   if (raw.isEmpty || selectedTag.isEmpty) return raw;
   try {
     final parsed = decodeJsonContent(raw);
@@ -506,9 +569,12 @@ String prepareConfigForSelectedOutbound(String raw, String selectedTag) {
       _patchSelectorDefaults(prunedOutbounds, selectedTag);
     }
 
+    if (metadataContent != null) materializeContinuityOverlay(config, selectedTag, metadataContent);
     _pruneServerMetadata(config, selectedTag);
     _stripCoreUnsafeMartenMetadata(config);
     return '${const JsonEncoder.withIndent('  ').convert(config)}\n';
+  } on ContinuityUnavailableException {
+    rethrow;
   } catch (_) {
     return raw;
   }
@@ -758,7 +824,7 @@ String stripLeadingFlagEmoji(String value) {
 /// Marten server metadata is a balanced marker such as `§id:abc123§`.
 /// Native share-link parsers use a single-delimiter suffix (`§ 0`) only to
 /// make tags unique; that suffix must not require a `servers` metadata entry.
-bool hasTagMetadata(String tag) => RegExp('§[^§]+§').hasMatch(tag);
+bool hasTagMetadata(String tag) => RegExp(r'§(?!\s*\d+\s*§)[^§]+§').hasMatch(tag);
 
 String? tunnelPingUrlForServer(String server) {
   final host = server.trim();
@@ -858,11 +924,46 @@ final _countryAliases = <RegExp, String>{
 };
 
 class PendingProxySelectionNotifier extends Notifier<String?> {
+  String? _profileId;
+  String? _fingerprint;
+  int? _revision;
   @override
   String? build() => null;
 
   String? get selected => state;
-  set selected(String? tag) => state = tag;
+  set selected(String? tag) {
+    _profileId = null;
+    _fingerprint = null;
+    _revision = null;
+    state = tag;
+  }
+
+  void selectForProfile(String profileId, String tag, {required String? fingerprint, required int revision}) {
+    _profileId = profileId;
+    _fingerprint = fingerprint;
+    _revision = revision;
+    state = tag;
+  }
+
+  String? selectedForProfile(String profileId, {required String? fingerprint, required int revision}) =>
+      fingerprint != null && _profileId == profileId && _fingerprint == fingerprint && _revision == revision
+      ? state
+      : null;
+
+  void selectForOutbounds(
+    String profileId,
+    String tag,
+    Iterable<LocalOutbound> items, {
+    String? origin,
+    required int revision,
+  }) => selectForProfile(profileId, tag, fingerprint: _selectionForTag(items, tag, origin), revision: revision);
+
+  String? selectedForOutbounds(
+    String profileId,
+    Iterable<LocalOutbound> items, {
+    String? origin,
+    required int revision,
+  }) => selectedForProfile(profileId, fingerprint: _selectionForTag(items, state, origin), revision: revision);
 }
 
 final pendingProxySelectionProvider = NotifierProvider<PendingProxySelectionNotifier, String?>(
@@ -872,11 +973,14 @@ final pendingProxySelectionProvider = NotifierProvider<PendingProxySelectionNoti
 const _selectedProxyByProfilePrefKey = 'selected_proxy_by_profile';
 
 class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> {
-  SelectedProxyByProfileNotifier(SharedPreferences preferences) : this._(preferences, _readEntries(preferences));
+  SelectedProxyByProfileNotifier(SharedPreferences preferences, {ProfileMutationCoordinator? coordinator})
+    : this._(preferences, _readEntries(preferences), coordinator);
 
-  SelectedProxyByProfileNotifier._(this._preferences, this._entries) : super(_stateFromEntries(_entries));
+  SelectedProxyByProfileNotifier._(this._preferences, this._entries, this._coordinator)
+    : super(_stateFromEntries(_entries));
 
   final SharedPreferences _preferences;
+  final ProfileMutationCoordinator? _coordinator;
   Map<String, _RememberedProxySelection> _entries;
 
   static Map<String, _RememberedProxySelection> _readEntries(SharedPreferences preferences) {
@@ -892,7 +996,12 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
         if (value is Map) {
           final tag = value['tag']?.toString() ?? '';
           if (tag.isEmpty) continue;
-          entries[profileId] = _RememberedProxySelection(tag: tag, fingerprint: value['fingerprint']?.toString());
+          entries[profileId] = _RememberedProxySelection(
+            tag: tag,
+            fingerprint: value['fingerprint']?.toString(),
+            sourceIdentity: value['source_identity']?.toString(),
+            securityIdentity: value['security_identity']?.toString(),
+          );
         } else {
           final tag = value?.toString() ?? '';
           if (tag.isEmpty) continue;
@@ -912,45 +1021,157 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
     };
   }
 
-  String? rememberedTagFor(String profileId, Iterable<String> availableTags) {
+  String? rememberedTagFor(
+    String profileId,
+    Iterable<String> availableTags, {
+    String? selectionFingerprint,
+    Iterable<String> ambiguousTags = const [],
+    bool requireVerifiedIdentity = false,
+  }) {
     final entry = _entries[profileId];
     if (entry == null || entry.fingerprint == null) return null;
     final tags = _normalizeOutboundTags(availableTags);
     if (tags.isEmpty || !tags.contains(entry.tag)) return null;
-    if (entry.fingerprint != _outboundListFingerprint(tags)) return null;
+    if (ambiguousTags.contains(entry.tag) || (requireVerifiedIdentity && selectionFingerprint == null)) return null;
+    if (entry.fingerprint != (selectionFingerprint ?? _outboundListFingerprint(tags))) return null;
     return entry.tag;
   }
 
-  Future<void> select(String profileId, String tag, {Iterable<String> availableTags = const []}) async {
+  Future<String?> latestRememberedTagFor(
+    String profileId,
+    Iterable<String> availableTags, {
+    String? selectionFingerprint,
+    Iterable<String> ambiguousTags = const [],
+    bool requireVerifiedIdentity = false,
+  }) async {
+    await _preferences.reload();
+    _entries = _readEntries(_preferences);
+    return rememberedTagFor(
+      profileId,
+      availableTags,
+      selectionFingerprint: selectionFingerprint,
+      ambiguousTags: ambiguousTags,
+      requireVerifiedIdentity: requireVerifiedIdentity,
+    );
+  }
+
+  Future<void> select(
+    String profileId,
+    String tag, {
+    Iterable<String> availableTags = const [],
+    String? selectionFingerprint,
+    Iterable<String> ambiguousTags = const [],
+    bool requireVerifiedIdentity = false,
+    String? sourceIdentity,
+    String? securityIdentity,
+  }) async {
     if (profileId.isEmpty || tag.isEmpty) return;
-    final tags = _normalizeOutboundTags(availableTags);
-    final fingerprintTags = tags.contains(tag) ? tags : <String>[...tags, tag];
-    final nextEntries = {
-      ..._entries,
-      profileId: _RememberedProxySelection(tag: tag, fingerprint: _outboundListFingerprint(fingerprintTags)),
-    };
-    _entries = nextEntries;
-    state = _stateFromEntries(nextEntries);
-    await _preferences.setString(_selectedProxyByProfilePrefKey, jsonEncode(_entriesToJson(nextEntries)));
+    Future<void> publish() async {
+      await _preferences.reload();
+      _entries = _readEntries(_preferences);
+      final tags = _normalizeOutboundTags(availableTags);
+      final fingerprintTags = tags.contains(tag) ? tags : <String>[...tags, tag];
+      final nextEntries = {
+        ..._entries,
+        if (!ambiguousTags.contains(tag) && (!requireVerifiedIdentity || selectionFingerprint != null))
+          profileId: _RememberedProxySelection(
+            tag: tag,
+            fingerprint: selectionFingerprint ?? _outboundListFingerprint(fingerprintTags),
+            sourceIdentity: sourceIdentity,
+            securityIdentity: securityIdentity,
+          ),
+      };
+      if (ambiguousTags.contains(tag) || (requireVerifiedIdentity && selectionFingerprint == null)) {
+        nextEntries.remove(profileId);
+      }
+      await _preferences.setString(_selectedProxyByProfilePrefKey, jsonEncode(_entriesToJson(nextEntries)));
+      _entries = nextEntries;
+      state = _stateFromEntries(nextEntries);
+    }
+
+    if (_coordinator == null) {
+      await publish();
+    } else {
+      await _coordinator.run(publish);
+    }
+  }
+}
+
+extension VerifiedProxySelection on SelectedProxyByProfileNotifier {
+  String? rememberedForOutbounds(String profileId, Iterable<LocalOutbound> outbounds, {String? origin}) {
+    final items = outbounds.toList(growable: false);
+    final entry = _entries[profileId];
+    if (entry == null ||
+        entry.sourceIdentity == null ||
+        entry.securityIdentity == null ||
+        entry.fingerprint != _selectionOrder(items, origin)) {
+      return null;
+    }
+    final matching = items
+        .where(
+          (item) =>
+              !item.selectionAmbiguous &&
+              item.selectionIdentity == entry.securityIdentity &&
+              _selectionSource(item) == entry.sourceIdentity,
+        )
+        .toList();
+    return matching.length == 1 ? matching.single.tag : null;
+  }
+
+  Future<String?> latestRememberedForOutbounds(
+    String profileId,
+    Iterable<LocalOutbound> items, {
+    String? origin,
+  }) async {
+    await _preferences.reload();
+    _entries = SelectedProxyByProfileNotifier._readEntries(_preferences);
+    return rememberedForOutbounds(profileId, items, origin: origin);
+  }
+
+  Future<void> selectForOutbounds(String profileId, String tag, Iterable<LocalOutbound> outbounds, {String? origin}) {
+    final items = outbounds.toList(growable: false);
+    final matching = items.where((item) => item.tag == tag).toList(growable: false);
+    final item = matching.length == 1 ? matching.single : null;
+    return select(
+      profileId,
+      tag,
+      availableTags: items.map((item) => item.tag),
+      selectionFingerprint: item?.selectionIdentity == null ? null : _selectionOrder(items, origin),
+      ambiguousTags: [...ambiguousSelectionTags(items), if (item == null) tag],
+      requireVerifiedIdentity: true,
+      sourceIdentity: item == null ? null : _selectionSource(item),
+      securityIdentity: item?.selectionIdentity,
+    );
   }
 }
 
 final selectedProxyByProfileProvider = StateNotifierProvider<SelectedProxyByProfileNotifier, Map<String, String>>((
   ref,
 ) {
-  return SelectedProxyByProfileNotifier(ref.watch(sharedPreferencesProvider).requireValue);
+  return SelectedProxyByProfileNotifier(
+    ref.watch(sharedPreferencesProvider).requireValue,
+    coordinator: ProfileMutationCoordinator(ref.watch(profilePathResolverProvider).directory),
+  );
 });
 
 class _RememberedProxySelection {
-  const _RememberedProxySelection({required this.tag, this.fingerprint});
+  const _RememberedProxySelection({required this.tag, this.fingerprint, this.sourceIdentity, this.securityIdentity});
 
   final String tag;
   final String? fingerprint;
+  final String? sourceIdentity;
+  final String? securityIdentity;
 }
 
 Map<String, dynamic> _entriesToJson(Map<String, _RememberedProxySelection> entries) {
   return {
-    for (final entry in entries.entries) entry.key: {'tag': entry.value.tag, 'fingerprint': entry.value.fingerprint},
+    for (final entry in entries.entries)
+      entry.key: {
+        'tag': entry.value.tag,
+        'fingerprint': entry.value.fingerprint,
+        if (entry.value.sourceIdentity != null) 'source_identity': entry.value.sourceIdentity,
+        if (entry.value.securityIdentity != null) 'security_identity': entry.value.securityIdentity,
+      },
   };
 }
 
@@ -984,6 +1205,7 @@ Future<int> nativeTLSHandshakeProbe(
   MethodChannel channel = _martenMethodChannel,
   bool? isAndroid,
 }) async {
+  if (windowsVpnProtection.requiresProxy) return -1;
   final endpointHost = host.trim();
   final tlsServerName = serverName?.trim();
   if (endpointHost.isEmpty || port <= 0 || port > 65535) return -1;
@@ -1048,15 +1270,21 @@ enum LocalPingMode { preConnect, connectedRoute }
 ///     missing or unhealthy (e.g. legacy single-node subscriptions).
 class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with InfraLogger {
   @override
-  Map<String, Map<String, int>> build() => const {};
+  Map<String, Map<String, int>> build() {
+    ref.onDispose(_manualPendingTokens.clear);
+    return const {};
+  }
 
   final Map<String, _LocalPingRun> _activeRuns = {};
   final _scheduler = _LocalPingScheduler(_maxConcurrentPings);
   Future<void>? _nativeProbeRetirement;
   bool _nativeProbeRetirementKeepsBlocked = false;
+  int _manualPendingSequence = 0;
+  final _manualPendingTokens = <String, int>{};
 
   void clear(String profileId) {
     if (profileId.isEmpty) return;
+    _manualPendingTokens.remove(profileId);
     final activeRun = _activeRuns.remove(profileId);
     if (activeRun != null) {
       unawaited(_retireRun(activeRun, keepNativeAdmissionBlocked: false));
@@ -1068,7 +1296,27 @@ class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with Inf
 
   void markPending(String profileId, Iterable<LocalOutbound> outbounds) {
     if (profileId.isEmpty) return;
+    _manualPendingTokens.remove(profileId);
     _replaceProfileResults(profileId, {for (final outbound in outbounds) outbound.tag: 0});
+  }
+
+  int beginPending(String profileId, Iterable<LocalOutbound> outbounds) {
+    markPending(profileId, outbounds);
+    final token = ++_manualPendingSequence;
+    _manualPendingTokens[profileId] = token;
+    return token;
+  }
+
+  void recordPending(String profileId, int token, String tag, int delay) {
+    if (_manualPendingTokens[profileId] == token) record(profileId, tag, delay);
+  }
+
+  void finishPending(String profileId, int token) {
+    if (_manualPendingTokens[profileId] != token) return;
+    _manualPendingTokens.remove(profileId);
+    final results = state[profileId];
+    if (results == null || !results.containsValue(0)) return;
+    _replaceProfileResults(profileId, Map<String, int>.from(results)..removeWhere((_, delay) => delay == 0));
   }
 
   void record(String profileId, String tag, int delay) {
@@ -1105,6 +1353,7 @@ class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with Inf
     required LocalPingMode mode,
   }) async {
     if (profileId.isEmpty || _activeRuns.containsKey(profileId)) return;
+    _manualPendingTokens.remove(profileId);
     _activeRuns[profileId] = run;
     try {
       _replaceProfileResults(profileId, {for (final outbound in outbounds) outbound.tag: 0});
@@ -1123,7 +1372,7 @@ class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with Inf
   Future<void> _retireRun(_LocalPingRun run, {required bool keepNativeAdmissionBlocked}) async {
     run.cancel();
     _scheduler.cancel(run);
-    if (!run.nativeProbeStarted) return;
+    if (!Platform.isAndroid || !run.nativeProbeStarted) return;
 
     final activeRetirement = _nativeProbeRetirement;
     if (activeRetirement != null) {
@@ -1223,6 +1472,7 @@ class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with Inf
   }
 
   Future<int> _tcpProbe(_LocalPingRun run, String host, int port) async {
+    if (windowsVpnProtection.requiresProxy) return -1;
     if (run.isCancelled || host.isEmpty || port <= 0) return -1;
     final sw = Stopwatch()..start();
     ConnectionTask<Socket>? connectionTask;
@@ -1273,6 +1523,7 @@ class LocalPingNotifier extends Notifier<Map<String, Map<String, int>>> with Inf
   }
 
   Future<int> _httpTunnelPing(_LocalPingRun run, String url) async {
+    if (windowsVpnProtection.requiresProxy) return -1;
     final uri = Uri.tryParse(url);
     if (run.isCancelled || uri == null) return -1;
     HttpClient? client;

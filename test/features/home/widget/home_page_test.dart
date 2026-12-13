@@ -11,9 +11,13 @@ void main() {
     expect(scaffoldStart, greaterThan(listenerStart));
     final connectedListener = source.substring(listenerStart, scaffoldStart);
 
-    expect(connectedListener, contains('rememberedTagFor(activeProfile.id, tags)'));
-    expect(connectedListener, contains('if (remembered != tag)'));
-    expect(connectedListener, contains('selectedProxyByProfileProvider.notifier).select('));
+    expect(
+      connectedListener,
+      contains('rememberedForOutbounds(activeProfile.id, outbounds, origin: routeSelectionOrigin(activeProfile))'),
+    );
+    expect(connectedListener, contains('if (remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag))'));
+    expect(connectedListener, contains('selectedProxyByProfileProvider.notifier)'));
+    expect(connectedListener, contains('.selectForOutbounds(activeProfile.id, tag, outbounds'));
     expect(connectedListener, contains('completed\n      // the fresh route probe before Connected is published'));
     expect(connectedListener, isNot(contains('proxyRepositoryProvider')));
     expect(connectedListener, isNot(contains('.selectProxy(')));

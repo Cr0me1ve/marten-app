@@ -3,9 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:marten/features/profile/data/subscription_compatibility.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _androidMetadata = <String, String>{
   'hwid': 'android-hwid-0011223344556677',
@@ -15,16 +14,26 @@ const _androidMetadata = <String, String>{
   'locale': 'en_US',
 };
 
+const _fallbackUserAgents = [
+  'v2rayNG/1.10.31',
+  'ClashMetaForAndroid/2.11.20',
+  'SFA/1.12.0 (1; sing-box 1.12.0; language en_US)',
+];
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const methodChannel = MethodChannel('app.marten.client/method');
+  var metadataCalls = 0;
 
   setUp(() {
+    metadataCalls = 0;
+    SharedPreferences.setMockInitialValues({});
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (
       call,
     ) async {
       if (call.method == 'get_subscription_client_metadata') {
+        metadataCalls++;
         return _androidMetadata;
       }
       return null;
@@ -36,134 +45,106 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  group('happ Android compatibility', () {
-    test('uses 5 for odd days and 6 for even days in Happ UA', () {
-      final oddUa = SubscriptionCompatibility.happAndroidUserAgent(DateTime.utc(2026, 8, 11));
-      final evenUa = SubscriptionCompatibility.happAndroidUserAgent(DateTime.utc(2026, 8, 12));
+  group('Happ Android compatibility', () {
+    for (final testCase in [
+      (date: DateTime.utc(2026, 8, 11), expected: 'Happ/4.1.0/Android/17860740401641591541'),
+      (date: DateTime.utc(2026, 8, 12), expected: 'Happ/4.1.0/Android/17860740401641591641'),
+      (date: DateTime.utc(2026, 8, 31), expected: 'Happ/4.1.0/Android/17860740401641591541'),
+    ]) {
+      test('uses the ${testCase.date.day.isEven ? 'even' : 'odd'}-day UA suffix on day ${testCase.date.day}', () {
+        expect(SubscriptionCompatibility.happAndroidUserAgent(testCase.date), testCase.expected);
+      });
+    }
 
-      expect(oddUa, equals('Happ/4.1.0/Android/17860740401641591541'));
-      expect(evenUa, equals('Happ/4.1.0/Android/17860740401641591641'));
-    });
-
-    test('adds Android-specific compatibility headers when metadata is available', () async {
+    test('places Android metadata on the Happ attempt and preserves fallback order', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
 
-      final attempts = await SubscriptionCompatibility.attempts(channel: methodChannel, now: DateTime.utc(2026, 8, 12));
+      final attempts = await SubscriptionCompatibility.attempts(now: DateTime.utc(2026, 8, 12));
 
+      expect(metadataCalls, 1);
       expect(attempts, hasLength(4));
-      expect(attempts[0].userAgent, equals('Happ/4.1.0/Android/17860740401641591641'));
-      expect(attempts[0].headers, containsPair('X-HWID', 'android-hwid-0011223344556677'));
-      expect(attempts[0].headers, containsPair('X-Device-OS', 'android'));
-      expect(attempts[0].headers, containsPair('X-Ver-OS', '14'));
-      expect(attempts[0].headers, containsPair('X-Device-model', 'Pixel 9'));
-      expect(attempts[0].headers, containsPair('X-Device-Locale', 'en_US'));
-      expect(attempts[0].headers.containsKey('Connection'), isFalse);
-      expect(attempts[1].userAgent, equals('v2rayNG/1.10.31'));
-      expect(attempts[2].userAgent, equals('ClashMetaForAndroid/2.11.20'));
-      expect(attempts[3].userAgent, equals('SFA/1.12.0 (1; sing-box 1.12.0; language en_US)'));
+      expect(attempts.first.userAgent, 'Happ/4.1.0/Android/17860740401641591641');
+      expect(attempts.first.headers, {
+        'X-HWID': 'android-hwid-0011223344556677',
+        'X-Device-OS': 'android',
+        'X-Ver-OS': '14',
+        'X-Device-model': 'Pixel 9',
+        'X-Device-Locale': 'en_US',
+      });
+      expect(attempts.skip(1).map((attempt) => attempt.userAgent), orderedEquals(_fallbackUserAgents));
+      expect(attempts.skip(1).every((attempt) => attempt.headers.isEmpty), isTrue);
     });
 
-    test('reuses cached Android metadata when channel fails in background', () async {
-      SharedPreferences.setMockInitialValues({});
-      var requestCount = 0;
-      final prefs = await SharedPreferences.getInstance();
+    test('reuses the cached metadata after the headless channel becomes unavailable', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final preferences = await SharedPreferences.getInstance();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (
         call,
       ) async {
-        if (call.method == 'get_subscription_client_metadata') {
-          requestCount++;
-          if (requestCount == 1) {
-            return _androidMetadata;
-          }
-          throw MissingPluginException('no channel in background');
-        }
-        return null;
+        metadataCalls++;
+        if (metadataCalls == 1) return _androidMetadata;
+        throw MissingPluginException('activity channel is unavailable');
       });
-      debugDefaultTargetPlatformOverride = TargetPlatform.android;
 
-      final first = await SubscriptionCompatibility.attempts(
-        channel: methodChannel,
-        now: DateTime.utc(2026, 8, 12),
-        preferences: prefs,
-      );
-      final second = await SubscriptionCompatibility.attempts(
-        channel: methodChannel,
-        now: DateTime.utc(2026, 8, 12),
-        preferences: prefs,
-      );
+      final first = await SubscriptionCompatibility.attempts(now: DateTime.utc(2026, 8, 12), preferences: preferences);
+      final second = await SubscriptionCompatibility.attempts(now: DateTime.utc(2026, 8, 12), preferences: preferences);
 
-      expect(requestCount, equals(2));
-      expect(
-        prefs.getString(SubscriptionCompatibility.androidMetadataCacheKey),
-        equals(jsonEncode(_androidMetadata)),
-      );
-      expect(first, hasLength(4), reason: 'first attempt should include cached fallback candidate');
-      expect(second, hasLength(4), reason: 'channel failure in background must keep cached Happ attempt');
-      expect(first.first.userAgent, contains('Happ/4.1.0/Android/'));
-      expect(second.first.userAgent, equals(first.first.userAgent));
-      expect(second.first.headers['X-HWID'], equals('android-hwid-0011223344556677'));
-      expect(second.first.headers['X-Device-OS'], equals('android'));
+      expect(metadataCalls, 2);
+      expect(preferences.getString(SubscriptionCompatibility.androidMetadataCacheKey), jsonEncode(_androidMetadata));
       expect(
         second.map((attempt) => attempt.userAgent),
-        orderedEquals([
-          first.first.userAgent,
-          'v2rayNG/1.10.31',
-          'ClashMetaForAndroid/2.11.20',
-          'SFA/1.12.0 (1; sing-box 1.12.0; language en_US)',
-        ]),
+        orderedEquals([first.first.userAgent, ..._fallbackUserAgents]),
       );
+      expect(second.first.headers['X-HWID'], _androidMetadata['hwid']);
+      expect(second.first.headers['X-Device-model'], _androidMetadata['model']);
     });
 
-    test('falls back to default user agents when cache is missing and channel is unavailable', () async {
-      SharedPreferences.setMockInitialValues({});
-      final prefs = await SharedPreferences.getInstance();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (
-        call,
-      ) async {
-        if (call.method == 'get_subscription_client_metadata') {
-          throw MissingPluginException('no channel in background');
-        }
-        return null;
-      });
+    test('falls back when the channel and cache are both unavailable', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final preferences = await SharedPreferences.getInstance();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (call) {
+        metadataCalls++;
+        return Future<Object?>.error(MissingPluginException('activity channel is unavailable'));
+      });
 
-      final attempts = await SubscriptionCompatibility.attempts(
-        channel: methodChannel,
-        now: DateTime.utc(2026, 8, 12),
-        preferences: prefs,
-      );
+      final attempts = await SubscriptionCompatibility.attempts(preferences: preferences);
 
-      expect(attempts, hasLength(3));
-      expect(attempts[0].userAgent, equals('v2rayNG/1.10.31'));
-      expect(attempts[1].userAgent, equals('ClashMetaForAndroid/2.11.20'));
-      expect(attempts[2].userAgent, equals('SFA/1.12.0 (1; sing-box 1.12.0; language en_US)'));
+      expect(metadataCalls, 1);
+      expect(attempts.map((attempt) => attempt.userAgent), orderedEquals(_fallbackUserAgents));
+      expect(attempts.every((attempt) => attempt.headers.isEmpty), isTrue);
     });
 
-    test('ignores malformed cached Android metadata and keeps fallback candidates', () async {
+    test('ignores malformed and incomplete cached metadata', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
       SharedPreferences.setMockInitialValues({
-        SubscriptionCompatibility.androidMetadataCacheKey: '{broken-json',
+        SubscriptionCompatibility.androidMetadataCacheKey: jsonEncode({'hwid': 'only-hwid', 'os': 'android'}),
       });
-      final prefs = await SharedPreferences.getInstance();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (
-        call,
-      ) async {
-        if (call.method == 'get_subscription_client_metadata') {
-          throw MissingPluginException('no channel in background');
-        }
-        return null;
+      final preferences = await SharedPreferences.getInstance();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methodChannel, (call) {
+        metadataCalls++;
+        return Future<Object?>.error(MissingPluginException('activity channel is unavailable'));
       });
-      debugDefaultTargetPlatformOverride = TargetPlatform.android;
 
-      final attempts = await SubscriptionCompatibility.attempts(
-        channel: methodChannel,
-        now: DateTime.utc(2026, 8, 12),
-        preferences: prefs,
-      );
+      final attempts = await SubscriptionCompatibility.attempts(preferences: preferences);
+      expect(attempts.map((attempt) => attempt.userAgent), orderedEquals(_fallbackUserAgents));
 
-      expect(attempts, hasLength(3));
-      expect(attempts[0].userAgent, equals('v2rayNG/1.10.31'));
-      expect(attempts[1].userAgent, equals('ClashMetaForAndroid/2.11.20'));
-      expect(attempts[2].userAgent, equals('SFA/1.12.0 (1; sing-box 1.12.0; language en_US)'));
+      await preferences.setString(SubscriptionCompatibility.androidMetadataCacheKey, '{broken-json');
+      final malformed = await SubscriptionCompatibility.attempts(preferences: preferences);
+      expect(malformed.map((attempt) => attempt.userAgent), orderedEquals(_fallbackUserAgents));
+      expect(metadataCalls, 2);
+    });
+
+    test('does not read Android metadata on other platforms, even when a cache exists', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      SharedPreferences.setMockInitialValues({
+        SubscriptionCompatibility.androidMetadataCacheKey: jsonEncode(_androidMetadata),
+      });
+      final preferences = await SharedPreferences.getInstance();
+
+      final attempts = await SubscriptionCompatibility.attempts(preferences: preferences);
+
+      expect(metadataCalls, 0);
+      expect(attempts.map((attempt) => attempt.userAgent), orderedEquals(_fallbackUserAgents));
     });
   });
 }

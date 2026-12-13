@@ -29,14 +29,14 @@ class MethodHandlerResultTest {
         val result = RecordingResult()
 
         result.respondCatching {
-            throw IllegalStateException("Android always-on lockdown is disabled")
+            throw IllegalStateException("native route admission was sealed")
         }
 
         assertTrue("a failed method call must never acknowledge success", result.successes.isEmpty())
         assertEquals("the waiting Dart caller needs exactly one terminal error reply", 1, result.errors.size)
         val error = result.errors.single()
         assertEquals("marten_platform_error", error.code)
-        assertEquals("Android always-on lockdown is disabled", error.message)
+        assertEquals("native route admission was sealed", error.message)
         assertEquals("IllegalStateException", error.details)
         assertEquals(0, result.notImplementedCount)
     }
@@ -63,17 +63,27 @@ class MethodHandlerResultTest {
             "runCatching on MethodChannel.Result captures the exception without resolving Dart's Future",
             handler.contains("result.runCatching"),
         )
-        for (trigger in listOf("BeginVpnStartAdmission", "Setup", "Start", "Stop", "MarkStarted")) {
-            val branch = handler.substring(
-                handler.indexOf("Trigger.$trigger.method -> {").also {
-                    assertTrue("missing active lifecycle branch $trigger", it >= 0)
-                },
-            )
+        val guardedBranches = listOf(
+            "Trigger.BeginVpnStartAdmission.method -> {",
+            "Trigger.Setup.method -> {",
+            "Trigger.Start.method -> {",
+            "\"await_start_network\" -> {",
+            "Trigger.Stop.method -> {",
+            "Trigger.MarkStarted.method -> {",
+        ).associateWith { marker ->
+            sourceSection(handler, marker, "\n            }\n")
+        }
+        for ((marker, branch) in guardedBranches) {
             assertTrue(
-                "$trigger must resolve any thrown lifecycle failure through respondCatching",
+                "$marker must resolve a thrown lifecycle failure through respondCatching",
                 branch.contains("result.respondCatching {"),
             )
         }
+
+        val startBranch = guardedBranches.getValue("Trigger.Start.method -> {")
+        assertTrue("a superseded Start must complete normally with false", startBranch.contains("success(false)"))
+        assertTrue("the normal Start path must complete normally with true", startBranch.contains("success(true)"))
+        assertTrue("the Stop-won Start branch must return from its reply wrapper", startBranch.contains("return@respondCatching"))
     }
 
     @Test

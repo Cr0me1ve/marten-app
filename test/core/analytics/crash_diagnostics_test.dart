@@ -11,7 +11,7 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
   });
 
-  test('assembles native snapshot, reporter scope, and current local phase', () async {
+  test('combines native coverage, local reporter status, and the last admitted phase', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'get_crash_diagnostics');
       return 'MARTEN_CRASH_DIAGNOSTICS schema=1 collection=enabled history_status=available count=0';
@@ -28,9 +28,41 @@ void main() {
     expect(snapshot, contains('timestamp_ms='));
   });
 
+  test('redacts private native fields before the snapshot is exportable', () async {
+    const privateValues = <String>[
+      'crash.private.example',
+      'private-token',
+      'private-access-token',
+      'authorization=Bearer-private-token',
+      'person@example.com',
+      '192.0.2.10',
+      '550e8400-e29b-41d4-a716-446655440000',
+    ];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'get_crash_diagnostics');
+      return 'MARTEN_CRASH_DIAGNOSTICS schema=1 history_status=available '
+          'endpoint=https://crash.private.example/sub/private-token?access_token=private-access-token '
+          'authorization=Bearer-private-token person@example.com 192.0.2.10 '
+          '550e8400-e29b-41d4-a716-446655440000';
+    });
+
+    final snapshot = await CrashDiagnostics.snapshot(isAndroid: true);
+
+    for (final privateValue in privateValues) {
+      expect(snapshot, isNot(contains(privateValue)), reason: privateValue);
+    }
+    expect(snapshot, contains('MARTEN_CRASH_DIAGNOSTICS schema=1 history_status=available'));
+    expect(snapshot, contains('[redacted]'));
+  });
+
   test('uses privacy-safe fallback when native snapshot is unavailable', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) {
-      throw PlatformException(code: 'unavailable', message: 'secret.example.com token=private-token');
+      throw PlatformException(
+        code: 'unavailable',
+        message:
+            'https://secret.example.com/sub/private-token?access_token=private-access-token '
+            'person@example.com 198.51.100.7 exception=https://error.private.example/private-message',
+      );
     });
 
     final snapshot = await CrashDiagnostics.snapshot(isAndroid: true);
@@ -38,6 +70,29 @@ void main() {
     expect(snapshot, contains('MARTEN_CRASH_DIAGNOSTICS schema=1 history_status=unavailable'));
     expect(snapshot, contains('MARTEN_FLUTTER_REPORTING'));
     expect(snapshot, isNot(contains('secret.example.com')));
+    expect(snapshot, isNot(contains('private-token')));
+    expect(snapshot, isNot(contains('private-access-token')));
+    expect(snapshot, isNot(contains('person@example.com')));
+    expect(snapshot, isNot(contains('198.51.100.7')));
+    expect(snapshot, isNot(contains('error.private.example')));
+    expect(snapshot, isNot(contains('private-message')));
+  });
+
+  test('snapshot failures stay inside diagnostics and the local phase remains available', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) {
+      throw PlatformException(
+        code: 'diagnostic-write-failed',
+        message: 'https://native.private.example/device/private-id?token=private-token',
+      );
+    });
+
+    await expectLater(CrashDiagnostics.notePhase('startup_complete'), completes);
+    final snapshot = await CrashDiagnostics.snapshot(isAndroid: true);
+
+    expect(snapshot, contains('history_status=unavailable'));
+    expect(snapshot, contains('phase=startup_complete'));
+    expect(snapshot, isNot(contains('native.private.example')));
+    expect(snapshot, isNot(contains('private-id')));
     expect(snapshot, isNot(contains('private-token')));
   });
 

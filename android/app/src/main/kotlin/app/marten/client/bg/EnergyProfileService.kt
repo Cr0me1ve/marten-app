@@ -210,7 +210,6 @@ class EnergyProfileService : Service() {
 
                 }
                 val rate = samples.toDouble() / (System.currentTimeMillis()-start).coerceAtLeast(1)
-                writeProfileAtomic(File(reports,"dart-report-${vmSegment % 6}.txt"),report.toString())
                 val historyReady = appendProfileHistory(reports,"dart",history.toString())
                 report.append("\nHISTORY source=dart outcome=${if (historyReady) "ready" else "unavailable"}\n")
                 writeProfileAtomic(File(reports,"dart-report-${vmSegment % 6}.txt"),report.toString())

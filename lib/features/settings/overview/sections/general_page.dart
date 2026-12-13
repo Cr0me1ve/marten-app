@@ -1,5 +1,7 @@
 import 'package:dartx/dartx.dart';
 import 'package:flutter/material.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:humanizer/humanizer.dart';
 import 'package:marten/core/haptic/haptic_service.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
@@ -10,14 +12,13 @@ import 'package:marten/features/log/model/log_level.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
 import 'package:marten/features/settings/widget/preference_tile.dart';
 import 'package:marten/utils/utils.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:humanizer/humanizer.dart';
 
 class GeneralPage extends HookConsumerWidget {
   const GeneralPage({super.key});
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = ref.watch(translationsProvider).requireValue;
+    final startup = PlatformUtils.isDesktop ? ref.watch(autoStartNotifierProvider) : null;
 
     return Scaffold(
       appBar: AppBar(title: Text(t.pages.settings.general.title)),
@@ -26,12 +27,14 @@ class GeneralPage extends HookConsumerWidget {
           const LocalePrefTile(),
           const ThemeModePrefTile(),
           const EnableAnalyticsPrefTile(),
-          SwitchListTile.adaptive(
-            title: Text(t.pages.settings.general.autoIpCheck),
-            value: ref.watch(Preferences.autoCheckIp),
-            secondary: const Icon(Icons.flag_rounded),
-            onChanged: ref.read(Preferences.autoCheckIp.notifier).update,
-          ),
+          if (PlatformUtils.isMobile) const SubscriptionPushConsentPrefTile(),
+          if (!PlatformUtils.isIOS)
+            SwitchListTile.adaptive(
+              title: Text(t.pages.settings.general.autoIpCheck),
+              value: ref.watch(Preferences.autoCheckIp),
+              secondary: const Icon(Icons.flag_rounded),
+              onChanged: ref.read(Preferences.autoCheckIp.notifier).update,
+            ),
           if (PlatformUtils.isAndroid) ...[
             SwitchListTile.adaptive(
               title: Text(t.pages.settings.general.dynamicNotification),
@@ -51,10 +54,27 @@ class GeneralPage extends HookConsumerWidget {
             SwitchListTile.adaptive(
               title: Text(t.pages.settings.general.autoStart),
               secondary: const Icon(Icons.auto_mode_rounded),
-              value: ref.watch(autoStartNotifierProvider).asData!.value,
-              onChanged: (value) async => value
-                  ? await ref.read(autoStartNotifierProvider.notifier).enable()
-                  : await ref.read(autoStartNotifierProvider.notifier).disable(),
+              subtitle: startup?.hasError == true ? Text(t.pages.settings.general.autoStartError) : null,
+              value: startup?.valueOrNull ?? false,
+              onChanged: startup?.isLoading == true
+                  ? null
+                  : (value) async => value
+                        ? await ref.read(autoStartNotifierProvider.notifier).enable()
+                        : await ref.read(autoStartNotifierProvider.notifier).disable(),
+            ),
+            SwitchListTile.adaptive(
+              title: Text(t.pages.settings.general.desktopAutoConnect),
+              subtitle: Text(t.pages.settings.general.desktopAutoConnectMsg),
+              secondary: const Icon(Icons.link_rounded),
+              value: ref.watch(Preferences.desktopAutoConnect),
+              onChanged: ref.read(Preferences.desktopAutoConnect.notifier).update,
+            ),
+            SwitchListTile.adaptive(
+              title: Text(t.pages.settings.general.blockDesktopLan),
+              subtitle: Text(t.pages.settings.general.blockDesktopLanMsg),
+              secondary: const Icon(Icons.lan_outlined),
+              value: ref.watch(Preferences.blockDesktopLan),
+              onChanged: ref.read(Preferences.blockDesktopLan.notifier).update,
             ),
             SwitchListTile.adaptive(
               title: Text(t.pages.settings.general.silentStart),
@@ -76,10 +96,11 @@ class GeneralPage extends HookConsumerWidget {
             secondary: const Icon(Icons.bug_report_rounded),
             value: ref.watch(debugModeNotifierProvider),
             onChanged: (value) async {
-              if (value)
+              if (value) {
                 await ref
                     .read(dialogNotifierProvider.notifier)
                     .showOk(t.pages.settings.general.debugMode, t.pages.settings.general.debugModeMsg);
+              }
               await ref.read(debugModeNotifierProvider.notifier).update(value);
             },
           ),

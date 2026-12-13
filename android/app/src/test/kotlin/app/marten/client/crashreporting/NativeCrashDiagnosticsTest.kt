@@ -90,9 +90,14 @@ class NativeCrashDiagnosticsTest {
     fun `backend exceptions are swallowed for collection enabled and writes`() {
         val collectionThrows = RecordingBackend(throwCollectionEnabled = true)
         NativeCrashDiagnostics.logPhase("application", "on_create_end", collectionThrows)
+        assertEquals("failed readiness check is attempted once", 1, collectionThrows.collectionEnabledReads)
+        assertTrue("failed readiness must not attempt a log write", collectionThrows.loggedMessages.isEmpty())
+        assertEquals("failed readiness must not write custom keys", 0, collectionThrows.customKeyWrites)
 
         val logThrows = RecordingBackend(throwOnLog = true)
         NativeCrashDiagnostics.logPhase("application", "on_create_end", logThrows)
+        assertEquals("backend log failure must not proceed to partial key updates", 0, logThrows.customKeyWrites)
+        assertTrue(logThrows.customKeys.isEmpty())
 
         val keyThrows = RecordingBackend(throwOnSetCustomKey = true)
         NativeCrashDiagnostics.logPhase("application", "on_create_end", keyThrows)
@@ -100,6 +105,14 @@ class NativeCrashDiagnosticsTest {
         assertEquals(1, keyThrows.loggedMessages.size)
         assertEquals(1, keyThrows.customKeyWrites)
         assertTrue(keyThrows.customKeys.isEmpty())
+
+        val healthyAfterFailure = RecordingBackend()
+        NativeCrashDiagnostics.logPhase("service", "ready", healthyAfterFailure)
+        assertEquals(
+            "a failed Firebase write must not poison later lifecycle diagnostics",
+            "native component=service phase=ready",
+            healthyAfterFailure.loggedMessages.single(),
+        )
     }
 }
 

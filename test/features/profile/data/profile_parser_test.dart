@@ -3,19 +3,17 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/http_client/dio_http_client.dart';
 import 'package:marten/core/http_client/http_client_provider.dart';
-import 'package:marten/core/preferences/preferences_provider.dart';
 import 'package:marten/core/localization/translations.dart';
+import 'package:marten/core/preferences/preferences_provider.dart';
 import 'package:marten/features/profile/data/profile_parser.dart';
-import 'package:marten/features/profile/data/profile_data_providers.dart';
-import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:marten/features/profile/data/subscription_download_budget.dart';
+import 'package:marten/features/profile/model/profile_entity.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:uuid/uuid.dart';
 
 class _ProfileParserContext {
   _ProfileParserContext({required this.parser, required this.ref});
@@ -123,10 +121,18 @@ List<String> _linesWithoutTerminalNewline(String text) {
 }
 
 class _DownloadCall {
-  _DownloadCall({required this.url, required this.method, required this.extraHeaders});
+  _DownloadCall({
+    required this.url,
+    required this.path,
+    required this.method,
+    required this.cancelToken,
+    required this.extraHeaders,
+  });
 
   final String url;
+  final String path;
   final String method;
+  final CancelToken? cancelToken;
   final Map<String, String> extraHeaders;
 }
 
@@ -149,12 +155,19 @@ class _TrackingDioHttpClient extends DioHttpClient {
     Map<String, String>? extraHeaders,
     bool proxyOnly = false,
   }) async {
-    calls.add(_DownloadCall(url: url, method: method, extraHeaders: Map<String, String>.from(extraHeaders ?? {})));
+    calls.add(
+      _DownloadCall(
+        url: url,
+        path: path,
+        method: method,
+        cancelToken: cancelToken,
+        extraHeaders: Map<String, String>.from(extraHeaders ?? {}),
+      ),
+    );
     await File(path).writeAsString(body);
     return Response(
       requestOptions: RequestOptions(path: url),
       statusCode: 200,
-      data: null,
       headers: Headers(),
     );
   }
@@ -178,7 +191,15 @@ class _ScriptedDioHttpClient extends _TrackingDioHttpClient {
     Map<String, String>? extraHeaders,
     bool proxyOnly = false,
   }) async {
-    calls.add(_DownloadCall(url: url, method: method, extraHeaders: Map<String, String>.from(extraHeaders ?? {})));
+    calls.add(
+      _DownloadCall(
+        url: url,
+        path: path,
+        method: method,
+        cancelToken: cancelToken,
+        extraHeaders: Map<String, String>.from(extraHeaders ?? {}),
+      ),
+    );
     final outcome = outcomes[_outcomeIndex++];
     if (outcome != null) throw outcome;
     await File(path).writeAsString(body);
@@ -213,6 +234,15 @@ class _LateCompletingDioHttpClient extends _TrackingDioHttpClient {
     bool proxyOnly = false,
   }) {
     lateCalls++;
+    calls.add(
+      _DownloadCall(
+        url: url,
+        path: path,
+        method: method,
+        cancelToken: cancelToken,
+        extraHeaders: Map<String, String>.from(extraHeaders ?? {}),
+      ),
+    );
     scratchPath = path;
     receivedCancelToken = cancelToken;
     if (!entered.isCompleted) entered.complete();
@@ -251,7 +281,15 @@ class _CancelableIncludeDioHttpClient extends _TrackingDioHttpClient {
     Map<String, String>? extraHeaders,
     bool proxyOnly = false,
   }) async {
-    calls.add(_DownloadCall(url: url, method: method, extraHeaders: Map<String, String>.from(extraHeaders ?? {})));
+    calls.add(
+      _DownloadCall(
+        url: url,
+        path: path,
+        method: method,
+        cancelToken: cancelToken,
+        extraHeaders: Map<String, String>.from(extraHeaders ?? {}),
+      ),
+    );
     requestTokens.add(cancelToken);
     _started++;
     if (_started == 2 && !entered.isCompleted) entered.complete();
@@ -275,24 +313,8 @@ class _CancelableIncludeDioHttpClient extends _TrackingDioHttpClient {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  Future<ProfileParser> newParser(_TrackingDioHttpClient httpClient) async {
-    SharedPreferences.setMockInitialValues({});
-    final sharedPreferences = await SharedPreferences.getInstance();
-    final container = ProviderContainer(
-      overrides: [
-        sharedPreferencesProvider.overrideWith((_) => Future.value(sharedPreferences)),
-        deviceIdentityProvider.overrideWith(
-          (ref) => Future.value(
-            const DeviceIdentity(deviceId: 'device-id-for-tests', clientSecret: 'client-secret-for-tests'),
-          ),
-        ),
-        httpClientProvider.overrideWithValue(httpClient),
-      ],
-    );
-    addTearDown(container.dispose);
-    await container.read(sharedPreferencesProvider.future);
-    return container.read(profileParserProvider);
-  }
+  var profileId = 0;
+  String nextProfileId() => 'profile-parser-${++profileId}';
 
   Future<_ProfileParserContext> newParserWithRef(_TrackingDioHttpClient httpClient) async {
     SharedPreferences.setMockInitialValues({});
@@ -317,6 +339,9 @@ void main() {
     );
   }
 
+  Future<ProfileParser> newParser(_TrackingDioHttpClient httpClient) async =>
+      (await newParserWithRef(httpClient)).parser;
+
   const validBaseUrl = "https://example.com/configurations/user1/filename.yaml";
   const validExtendedUrl = "https://example.com/configurations/user1/filename.yaml?test#b";
   const validSupportUrl = "https://example.com/support";
@@ -326,7 +351,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: '',
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: validBaseUrl,
@@ -353,7 +378,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: '',
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: validExtendedUrl,
@@ -397,7 +422,7 @@ void main() {
         final profile = ProfileParser.parse(
           tempFilePath: '',
           profile: ProfileEntity.remote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             active: true,
             name: '',
             url: validExtendedUrl,
@@ -454,7 +479,7 @@ void main() {
         final profile = ProfileParser.parse(
           tempFilePath: '',
           profile: RemoteProfileEntity(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             active: true,
             name: '',
             url: validBaseUrl,
@@ -497,7 +522,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: file.path,
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: validBaseUrl,
@@ -512,12 +537,61 @@ void main() {
       });
     });
 
+    test('maps only current normalized destination bypass metadata into the profile override', () {
+      final file = File('${Directory.systemTemp.path}/marten-destination-bypass-profile-test.json');
+      file.writeAsStringSync('''
+{
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "split_tunnel": {
+    "bypass_apps": ["com.example.app"],
+    "bypass_domains": [" Example.COM. ", "*.Sub.Example.com", "https://invalid.example", "host.example:443"],
+    "bypass_ips": ["198.51.100.7", "invalid"],
+    "bypass_subnets": ["192.0.2.129/24", "192.0.2.0/24", "2001:DB8::1234/64"]
+  },
+  "subscription": {"name": "Server profile", "endpoints": ["https://edge.example.net"]}
+}
+''');
+      addTearDown(() {
+        if (file.existsSync()) file.deleteSync();
+      });
+
+      final profile = ProfileParser.parse(
+        tempFilePath: file.path,
+        profile: ProfileEntity.remote(
+          id: nextProfileId(),
+          active: true,
+          name: '',
+          url: validBaseUrl,
+          lastUpdate: DateTime.now(),
+          populatedHeaders: const {
+            'bypass-domains': ['stale.example'],
+            'bypass-ip-cidrs': ['203.0.113.0/24'],
+            'remote-dns-address': 'udp://8.8.8.8',
+          },
+        ),
+      );
+
+      profile.match((failure) => fail('parse failed: $failure'), (entity) {
+        final parsed = entity as RemoteProfileEntity;
+        final override = jsonDecode(parsed.profileOverride!) as Map<String, dynamic>;
+        expect(override['exclude-package'], ['com.example.app']);
+        expect(override['bypass-domains'], ['example.com', '*.sub.example.com']);
+        expect(override['bypass-ip-cidrs'], ['198.51.100.7', '192.0.2.0/24', '2001:db8::/64']);
+        expect(override['remote-dns-address'], 'udp://8.8.8.8');
+        expect(override['bypass-domains'], isNot(contains('stale.example')));
+        expect(override['bypass-ip-cidrs'], isNot(contains('203.0.113.0/24')));
+      });
+    });
+
     test("Should strip Marten split tunnel metadata before handing config to core", () {
       const content = '''
 {
   "outbounds": [{"type": "direct", "tag": "direct"}],
   "split_tunnel": {
-    "bypass_apps": ["ru.sberbankmobile"]
+    "bypass_apps": ["ru.sberbankmobile"],
+    "bypass_domains": ["example.com", "*.example.org"],
+    "bypass_ips": ["192.0.2.10"],
+    "bypass_subnets": ["2001:db8::/32"]
   }
 }
 ''';
@@ -634,15 +708,15 @@ void main() {
       final outbounds = normalized['outbounds'] as List<dynamic>;
       final byTag = {for (final outbound in outbounds) (outbound as Map<String, dynamic>)['tag'] as String: outbound};
 
-      expect(byTag.keys, unorderedEquals(['wg', 'icmp', 'choose', 'test']));
-      expect((byTag['wg']!['type']), 'wireguard');
-      expect((byTag['icmp']!['type']), 'icmp');
+      expect(byTag.keys, orderedEquals(['wg', 'icmp', 'choose', 'test']));
+      expect(byTag['wg']!['type'], 'wireguard');
+      expect(byTag['icmp']!['type'], 'icmp');
       expect(byTag['choose']!['outbounds'], ['wg']);
       expect(byTag['choose'], isNot(contains('default')));
       expect(byTag['test']!['outbounds'], ['icmp']);
       expect(
         (normalized['servers'] as List<dynamic>).map((server) => (server as Map<String, dynamic>)['tag']),
-        unorderedEquals(['wg', 'icmp']),
+        orderedEquals(['wg', 'icmp']),
       );
 
       final coreConfig = jsonDecode(ProfileParser.stripMartenSubscriptionMetadata(content)) as Map<String, dynamic>;
@@ -651,7 +725,7 @@ void main() {
         (coreConfig['outbounds'] as List<dynamic>).map(
           (outbound) => (outbound as Map<String, dynamic>)['tag'] as String,
         ),
-        unorderedEquals(['wg', 'icmp', 'choose', 'test']),
+        orderedEquals(['wg', 'icmp', 'choose', 'test']),
       );
     });
 
@@ -710,7 +784,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: file.path,
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: 'https://edge.example.com/sub/secret-token',
@@ -742,7 +816,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: file.path,
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: 'https://edge.example.com/sub/secret-token',
@@ -767,7 +841,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: file.path,
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: 'https://edge.example.com/sub/secret-token',
@@ -815,7 +889,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: '',
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: validBaseUrl,
@@ -826,7 +900,7 @@ void main() {
       expect(profile.isRight(), true);
       profile.match((l) {}, (r) {
         final rp = r as RemoteProfileEntity;
-        expect(rp.options, equals(ProfileOptions(updateInterval: ProfileParser.defaultUpdateInterval)));
+        expect(rp.options, equals(const ProfileOptions(updateInterval: ProfileParser.defaultUpdateInterval)));
       });
     });
 
@@ -843,7 +917,10 @@ void main() {
     }
   ],
   "split_tunnel": {
-    "bypass_apps": ["com.example.app"]
+    "bypass_apps": ["com.example.app"],
+    "bypass_domains": ["example.com"],
+    "bypass_ips": ["192.0.2.1"],
+    "bypass_subnets": ["2001:db8::/32"]
   },
   "subscription": {
     "expires_at": "2026-08-14T18:45:00Z"
@@ -876,7 +953,7 @@ void main() {
         final profile = ProfileParser.parse(
           tempFilePath: tempFile.path,
           profile: ProfileEntity.remote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             active: true,
             name: '',
             url: validBaseUrl,
@@ -890,7 +967,7 @@ void main() {
           final rp = r as RemoteProfileEntity;
           expect(rp.name, equals("Мой VPN"));
           expect(rp.url, equals(validBaseUrl));
-          expect(rp.options, equals(ProfileOptions(updateInterval: ProfileParser.defaultUpdateInterval)));
+          expect(rp.options, equals(const ProfileOptions(updateInterval: ProfileParser.defaultUpdateInterval)));
           expect(rp.expiresAt, isNotNull);
           expect(rp.subInfo?.upload, 100);
           expect(rp.subInfo?.download, 200);
@@ -912,7 +989,7 @@ void main() {
       final profile = ProfileParser.parse(
         tempFilePath: '',
         profile: ProfileEntity.remote(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: validBaseUrl,
@@ -955,7 +1032,7 @@ void main() {
       expect(ProfileParser.martenImportDownloadTarget("https://edge.example.com/api/sub/token-1/import"), isNull);
     });
 
-    test("Should include X-Marten-Capabilities with ICMP-v1 in remote import request headers", () async {
+    test("Should send the complete Marten capability list on remote import", () async {
       final httpClient = _TrackingDioHttpClient();
       final parser = await newParser(httpClient);
       final directory = await Directory.systemTemp.createTemp('marten-profile-parser-header-test-');
@@ -964,7 +1041,7 @@ void main() {
 
       final result = await parser
           .addRemote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             url: "https://edge.example.com/sub/token-1",
             tempFilePath: tempFilePath,
             userOverride: null,
@@ -978,10 +1055,10 @@ void main() {
       expect(call.url, equals("https://edge.example.com/sub/token-1"));
       expect(call.extraHeaders, containsPair("X-Device-ID", "device-id-for-tests"));
       expect(call.extraHeaders, containsPair("X-Client-Secret", "client-secret-for-tests"));
-      expect(call.extraHeaders["X-Marten-Capabilities"], contains('icmp-v1'));
+      expect(call.extraHeaders["X-Marten-Capabilities"], equals('icmp-v1,continuity-v2'));
     });
 
-    test("Should include X-Marten-Capabilities with ICMP-v1 in remote refresh request headers", () async {
+    test("Should send the complete Marten capability list on remote refresh", () async {
       final httpClient = _TrackingDioHttpClient();
       final parser = await newParser(httpClient);
       final directory = await Directory.systemTemp.createTemp('marten-profile-parser-header-test-refresh-');
@@ -989,7 +1066,7 @@ void main() {
       final tempFilePath = '${directory.path}/remote-profile.json';
 
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: '',
         url: "https://edge.example.com/sub/token-1",
@@ -1005,7 +1082,7 @@ void main() {
       expect(call.url, equals("https://edge.example.com/sub/token-1/refresh"));
       expect(call.extraHeaders, containsPair("X-Device-ID", "device-id-for-tests"));
       expect(call.extraHeaders, containsPair("X-Client-Secret", "client-secret-for-tests"));
-      expect(call.extraHeaders["X-Marten-Capabilities"], contains('icmp-v1'));
+      expect(call.extraHeaders["X-Marten-Capabilities"], equals('icmp-v1,continuity-v2'));
     });
 
     test('Should map remote load 409 as device limit without retrying', () async {
@@ -1027,7 +1104,7 @@ void main() {
 
       final result = await parser
           .addRemote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             url: candidateUrl,
             tempFilePath: '${directory.path}/remote-profile.json',
             userOverride: null,
@@ -1060,7 +1137,7 @@ void main() {
       final directory = await Directory.systemTemp.createTemp('marten-profile-parser-refresh-fallback-');
       addTearDown(() => directory.delete(recursive: true));
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: '',
         url: candidateUrl,
@@ -1110,7 +1187,7 @@ void main() {
         final directory = await Directory.systemTemp.createTemp('marten-profile-parser-terminal-refresh-');
         addTearDown(() => directory.delete(recursive: true));
         final profile = RemoteProfileEntity(
-          id: const Uuid().v4(),
+          id: nextProfileId(),
           active: true,
           name: '',
           url: candidateUrl,
@@ -1144,7 +1221,7 @@ void main() {
       final directory = await Directory.systemTemp.createTemp('marten-profile-parser-refresh-device-limit-');
       addTearDown(() => directory.delete(recursive: true));
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: '',
         url: candidateUrl,
@@ -1182,7 +1259,7 @@ void main() {
       final directory = await Directory.systemTemp.createTemp('marten-profile-parser-update-unsupported-');
       addTearDown(() => directory.delete(recursive: true));
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: 'working',
         url: candidateUrl,
@@ -1198,6 +1275,12 @@ void main() {
       expect(
         httpClient.calls.map((call) => call.url),
         orderedEquals(['$candidateUrl/refresh', candidateUrl, candidateUrl, candidateUrl]),
+      );
+      expect(httpClient.calls.first.extraHeaders['X-Marten-Capabilities'], 'icmp-v1,continuity-v2');
+      expect(
+        httpClient.calls.skip(1).every((call) => !call.extraHeaders.containsKey('X-Marten-Capabilities')),
+        isTrue,
+        reason: 'foreign compatibility clients keep their negotiated request headers',
       );
       expect(result.isLeft(), isTrue, reason: 'all responses are unsupported and should fail closed');
       result.match((failure) {
@@ -1219,7 +1302,7 @@ void main() {
 
     test("Should rotate subscription URLs across remembered LB endpoints", () {
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: '',
         url: "https://sub-a.example.net/sub/token-1",
@@ -1236,7 +1319,7 @@ void main() {
 
     test("Should skip unavailable LB endpoints after the current endpoint", () {
       final profile = RemoteProfileEntity(
-        id: const Uuid().v4(),
+        id: nextProfileId(),
         active: true,
         name: '',
         url: "https://sub-a.example.net/sub/token-1",
@@ -1270,7 +1353,7 @@ void main() {
         8,
         (index) =>
             '''
-    {"type":"vless","tag":"Berlin ${index}","server":"203.0.113.${index + 10}","server_port":443}
+    {"type":"vless","tag":"Berlin $index","server":"203.0.113.${index + 10}","server_port":443}
 ''',
       ).join(',');
       final subscriptionContent = base64Encode(utf8.encode('{"outbounds":[$outboundEntries]}'));
@@ -1283,7 +1366,7 @@ void main() {
     });
 
     test("does not throw and does not mark unsupported for JSON with malformed percent escape", () {
-      final content = '''
+      const content = '''
 {
   "outbounds": [
     {
@@ -1508,7 +1591,10 @@ void main() {
     }
   ],
   "split_tunnel": {
-    "bypass_apps": ["com.example.app"]
+    "bypass_apps": ["com.example.app"],
+    "bypass_domains": ["example.com", "*.example.org"],
+    "bypass_ips": ["192.0.2.1"],
+    "bypass_subnets": ["2001:db8::/32"]
   },
   "subscription": {
     "endpoints": ["https://endpoint-a.example.net", "https://endpoint-b.example.net"]
@@ -1558,7 +1644,13 @@ void main() {
         sourceContent: sourceContent,
       );
 
-      expect(restored, equals(parsedContent));
+      final parsedConfig = jsonDecode(parsedContent) as Map<String, dynamic>;
+      final restoredConfig = jsonDecode(restored) as Map<String, dynamic>;
+      expect(restoredConfig['outbounds'], equals(parsedConfig['outbounds']));
+      final provenance = ProfileParser.routeProvenanceFromContent(restored, 'Paris § 0');
+      expect(provenance, isNotNull);
+      expect(provenance!.runtimeTag, 'Paris § 0');
+      expect(provenance.ambiguous, isTrue);
     });
 
     test("returns parsed content unchanged for non-canonical parsed input", () {
@@ -1623,19 +1715,18 @@ void main() {
     });
 
     test('preserves non-URL lines and indentation when expanding remote includes', () async {
-      final content =
-          '''proxies:
-  - name: Format-Test
-    type: vless
-    server: 203.0.113.10
-    port: "443"
-    uuid: 00000000-1111-2222-3333-444455556666
-    tls: true
-    servername: example.test
-    network: tcp
-    - nested: item
-'''
-              .trimRight();
+      final content = [
+        'proxies:',
+        '  - name: Format-Test',
+        '    type: vless',
+        '    server: 203.0.113.10',
+        '    port: "443"',
+        '    uuid: 00000000-1111-2222-3333-444455556666',
+        '    tls: true',
+        '    servername: example.test',
+        '    network: tcp',
+        '    - nested: item',
+      ].join('\n');
 
       final includeFile = File('${directory.path}/profile.tmp.yaml');
       await includeFile.writeAsString('$content\nhttps://edge.example.com/subscription/format-test');
@@ -1792,21 +1883,20 @@ void main() {
   group('subscription download budget', () {
     test('local import shares caller cancellation across active includes and cleans plaintext scratch', () async {
       final httpClient = _CancelableIncludeDioHttpClient();
-      addTearDown(() {
-        if (!httpClient.allowLateWrites.isCompleted) httpClient.allowLateWrites.complete();
-      });
       final context = await newParserWithRef(httpClient);
       final directory = await Directory.systemTemp.createTemp('marten-profile-local-import-cancel-');
       addTearDown(() => directory.delete(recursive: true));
+      addTearDown(() {
+        if (!httpClient.allowLateWrites.isCompleted) httpClient.allowLateWrites.complete();
+      });
       final tempFile = File('${directory.path}/profile.tmp');
       final callerToken = CancelToken();
-      const includes = '''https://include.example.test/one
-https://include.example.test/two''';
+      final includes = ['https://include.example.test/one', 'https://include.example.test/two'].join('\n');
       await tempFile.writeAsString(includes);
 
       final import = context.parser
           .addLocal(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             content: includes,
             tempFilePath: tempFile.path,
             userOverride: null,
@@ -1872,12 +1962,38 @@ https://include.example.test/two''';
       await tempFile.writeAsString(localConfig);
 
       final result = await context.parser
-          .addLocal(id: const Uuid().v4(), content: localConfig, tempFilePath: tempFile.path, userOverride: null)
+          .addLocal(id: nextProfileId(), content: localConfig, tempFilePath: tempFile.path, userOverride: null)
           .run();
 
       expect(result.isRight(), isTrue);
       expect(httpClient.calls, isEmpty);
       expect(await tempFile.readAsString(), localConfig);
+    });
+
+    test('one local import uses a single at-most-30-second budget for every remote include', () async {
+      const urls = ['https://include.example.test/first', 'https://include.example.test/second'];
+      final httpClient = _TrackingDioHttpClient(
+        body: 'vless://00000000-1111-2222-3333-444455556666@edge.example.test:443#Imported',
+      );
+      final context = await newParserWithRef(httpClient);
+      final parser = ProfileParser(ref: context.ref, httpClient: httpClient);
+      final directory = await Directory.systemTemp.createTemp('marten-profile-shared-include-budget-');
+      addTearDown(() => directory.delete(recursive: true));
+      final tempFile = File('${directory.path}/profile.tmp');
+      final includes = urls.join('\n');
+      await tempFile.writeAsString(includes);
+
+      final result = await parser
+          .addLocal(id: nextProfileId(), content: includes, tempFilePath: tempFile.path, userOverride: null)
+          .run();
+
+      expect(result.isRight(), isTrue);
+      expect(httpClient.calls.map((call) => call.url), orderedEquals(urls));
+      expect(httpClient.calls, hasLength(2));
+      final tokens = httpClient.calls.map((call) => call.cancelToken).toList();
+      expect(tokens.first, isNotNull);
+      expect(identical(tokens[0], tokens[1]), isTrue, reason: 'all include requests share the import budget token');
+      expect(await tempFile.exists(), isTrue, reason: 'the caller-owned import document remains available');
     });
 
     test('deadline cancels the in-flight request and ignores its late file write', () async {
@@ -1886,7 +2002,7 @@ https://include.example.test/two''';
       final parser = ProfileParser(
         ref: context.ref,
         httpClient: httpClient,
-        downloadTimeout: const Duration(milliseconds: 25),
+        downloadTimeout: const Duration(milliseconds: 100),
       );
       final directory = await Directory.systemTemp.createTemp('marten-profile-download-deadline-');
       addTearDown(() => directory.delete(recursive: true));
@@ -1894,7 +2010,7 @@ https://include.example.test/two''';
 
       final result = await parser
           .addRemote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             url: 'https://edge.example.test/sub/token',
             tempFilePath: targetPath,
             userOverride: null,
@@ -1908,6 +2024,11 @@ https://include.example.test/two''';
 
       final scratchPath = httpClient.scratchPath;
       expect(scratchPath, isNotNull, reason: 'the request must use an isolated scratch path');
+      final scratchDeleted = Completer<void>();
+      final deletionSubscription = Directory(directory.path).watch(events: FileSystemEvent.delete).listen((event) {
+        if (event.path.contains('.download-') && !scratchDeleted.isCompleted) scratchDeleted.complete();
+      });
+      addTearDown(deletionSubscription.cancel);
       httpClient.response.complete(
         Response(
           requestOptions: RequestOptions(path: 'https://edge.example.test/sub/token'),
@@ -1916,12 +2037,8 @@ https://include.example.test/two''';
         ),
       );
       await httpClient.downloadWritten.future.timeout(const Duration(seconds: 5));
-
+      await scratchDeleted.future.timeout(const Duration(seconds: 5));
       final scratchFile = File(scratchPath!);
-      final cleanupDeadline = DateTime.now().add(const Duration(seconds: 5));
-      while (await scratchFile.exists() && DateTime.now().isBefore(cleanupDeadline)) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
       expect(await File(targetPath).exists(), isFalse, reason: 'late completion must not promote a stale config');
       expect(await scratchFile.exists(), isFalse, reason: 'late scratch file must be removed');
       expect(await Directory(directory.path).list().toList(), isEmpty, reason: 'late scratch cleanup must finish');
@@ -1940,7 +2057,7 @@ https://include.example.test/two''';
       final callerToken = CancelToken();
       final operation = parser
           .addRemote(
-            id: const Uuid().v4(),
+            id: nextProfileId(),
             url: 'https://edge.example.test/sub/token',
             tempFilePath: '${directory.path}/profile.json',
             userOverride: null,
@@ -1959,13 +2076,15 @@ https://include.example.test/two''';
     });
 
     test('budget itself actively cancels a pending operation at its deadline', () async {
-      final budget = SubscriptionDownloadBudget(timeout: const Duration(milliseconds: 20));
+      final budget = SubscriptionDownloadBudget(timeout: const Duration(milliseconds: 100));
       final pending = Completer<int>();
 
-      await expectLater(budget.run(() => pending.future), throwsA(isA<DioException>()));
-
-      expect(budget.cancelToken.isCancelled, isTrue);
-      budget.dispose();
+      try {
+        await expectLater(budget.run(() => pending.future), throwsA(isA<DioException>()));
+        expect(budget.cancelToken.isCancelled, isTrue);
+      } finally {
+        budget.dispose();
+      }
     });
 
     test('late remote include response is removed after the shared deadline expires', () async {
@@ -1975,7 +2094,8 @@ https://include.example.test/two''';
       addTearDown(() => directory.delete(recursive: true));
       final profile = File('${directory.path}/profile.tmp');
       await profile.writeAsString('https://include.example.test/config');
-      final budget = SubscriptionDownloadBudget(timeout: const Duration(milliseconds: 25));
+      final budget = SubscriptionDownloadBudget(timeout: const Duration(milliseconds: 100));
+      addTearDown(budget.dispose);
 
       await expectLater(
         context.parser.expandRemoteLinesInParallel(
@@ -1989,6 +2109,13 @@ https://include.example.test/two''';
       );
       expect(httpClient.lateCalls, 1);
       expect(httpClient.receivedCancelToken?.isCancelled, isTrue);
+      final scratchPath = httpClient.scratchPath;
+      expect(scratchPath, isNotNull);
+      final scratchDeleted = Completer<void>();
+      final deletionSubscription = Directory(directory.path).watch(events: FileSystemEvent.delete).listen((event) {
+        if (event.path.contains('.include-') && !scratchDeleted.isCompleted) scratchDeleted.complete();
+      });
+      addTearDown(deletionSubscription.cancel);
 
       httpClient.response.complete(
         Response(
@@ -1997,12 +2124,8 @@ https://include.example.test/two''';
           headers: Headers(),
         ),
       );
-      await httpClient.downloadWritten.future;
-      final cleanupDeadline = DateTime.now().add(const Duration(seconds: 2));
-      while (await Directory(directory.path).list().length > 1 && DateTime.now().isBefore(cleanupDeadline)) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      budget.dispose();
+      await httpClient.downloadWritten.future.timeout(const Duration(seconds: 5));
+      await scratchDeleted.future.timeout(const Duration(seconds: 5));
 
       expect(
         (await Directory(directory.path).list().toList()).map((entity) => entity.path),

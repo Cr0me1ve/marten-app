@@ -3,11 +3,11 @@ import 'package:fpdart/fpdart.dart';
 import 'package:marten/core/http_client/dio_http_client.dart';
 import 'package:marten/core/utils/exception_handler.dart';
 import 'package:marten/features/proxy/model/ip_info_entity.dart' as oldipinfo;
-
 import 'package:marten/features/proxy/model/proxy_failure.dart';
 import 'package:marten/martencore/generated/v2/hcore/hcore.pb.dart';
 import 'package:marten/martencore/marten_core_service.dart';
 import 'package:marten/utils/custom_loggers.dart';
+import 'package:marten/utils/platform_utils.dart';
 
 abstract interface class ProxyRepository {
   // Stream<Either<ProxyFailure, List<OutboundGroup>>> watchProxies();
@@ -102,6 +102,7 @@ class ProxyRepositoryImpl with ExceptionHandler, InfraLogger implements ProxyRep
   @override
   TaskEither<ProxyFailure, oldipinfo.IpInfo> getCurrentIpInfo(CancelToken cancelToken) {
     return TaskEither.tryCatch(() async {
+      if (PlatformUtils.isIOS) throw const UnknownIp();
       Object? error;
       for (final source in _ipInfoSources.entries) {
         try {

@@ -50,7 +50,6 @@ CloseApplications=force
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: {% if CREATE_DESKTOP_ICON != true %}unchecked{% else %}checkedonce{% endif %}
-Name: "launchAtStartup"; Description: "{cm:AutoStartProgram,{{DISPLAY_NAME}}}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: {% if LAUNCH_AT_STARTUP != true %}unchecked{% else %}checkedonce{% endif %}
 [Files]
 Source: "{{SOURCE_DIR}}\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
@@ -58,20 +57,56 @@ Source: "{{SOURCE_DIR}}\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 [Icons]
 Name: "{autoprograms}\\{{DISPLAY_NAME}}"; Filename: "{app}\\{{EXECUTABLE_NAME}}"
 Name: "{autodesktop}\\{{DISPLAY_NAME}}"; Filename: "{app}\\{{EXECUTABLE_NAME}}"; Tasks: desktopicon
-Name: "{userstartup}\\{{DISPLAY_NAME}}"; Filename: "{app}\\{{EXECUTABLE_NAME}}"; WorkingDir: "{app}"; Tasks: launchAtStartup
 [Run]
 Filename: "{app}\\{{EXECUTABLE_NAME}}"; Description: "{cm:LaunchProgram,{{DISPLAY_NAME}}}"; Flags: {% if PRIVILEGES_REQUIRED == 'admin' %}runascurrentuser{% endif %} nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\Marten"
 
+[CustomMessages]
+ProtectionCleanupFailed=VPN protection could not be released. Open Marten, disconnect, then retry uninstalling.
+russian.ProtectionCleanupFailed=Не удалось отключить защиту VPN. Откройте Marten, отключитесь и повторите удаление.
+ProtectionMigrationFailed=VPN protection could not be migrated. Disconnect in Marten and retry setup.
+russian.ProtectionMigrationFailed=Не удалось обновить защиту VPN. Отключитесь в Marten и повторите установку.
+
 [Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if not Exec(ExpandConstant('{app}\MartenCli.exe'), '--migrate-windows-vpn-protection', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    RaiseException(ExpandConstant('{cm:ProtectionMigrationFailed}'));
+  if ResultCode <> 0 then
+    RaiseException(ExpandConstant('{cm:ProtectionMigrationFailed}'));
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM Marten.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Exec(ExpandConstant('{app}\MartenCli.exe'), '--release-windows-vpn-protection', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    MsgBox(ExpandConstant('{cm:ProtectionCleanupFailed}'), mbError, MB_OK);
+    Exit;
+  end;
+  if ResultCode <> 0 then
+  begin
+    MsgBox(ExpandConstant('{cm:ProtectionCleanupFailed}'), mbError, MB_OK);
+    Exit;
+  end;
+  Result := True;
+end;
+
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
 begin
-  Exec('taskkill', '/F /IM marten.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-  Exec('net', 'stop "MartenTunnelService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-  Exec('sc.exe', 'delete "MartenTunnelService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  Exec('taskkill', '/F /IM marten.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('net', 'stop "MartenTunnelService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('sc.exe', 'delete "MartenTunnelService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := True;
 end;

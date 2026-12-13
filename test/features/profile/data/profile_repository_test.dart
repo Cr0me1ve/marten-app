@@ -4,21 +4,27 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/crypto/profile_crypto.dart';
 import 'package:marten/core/db/db.dart';
+import 'package:marten/core/db/provider/db_providers.dart';
 import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/http_client/dio_http_client.dart';
 import 'package:marten/core/http_client/http_client_provider.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
-import 'package:marten/features/profile/data/profile_data_source.dart';
+import 'package:marten/features/home/data/local_outbounds_provider.dart';
 import 'package:marten/features/profile/data/profile_data_mapper.dart';
+import 'package:marten/features/profile/data/profile_data_providers.dart';
+import 'package:marten/features/profile/data/profile_data_source.dart';
 import 'package:marten/features/profile/data/profile_parser.dart';
 import 'package:marten/features/profile/data/profile_path_resolver.dart';
 import 'package:marten/features/profile/data/profile_repository.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
+import 'package:marten/features/profile/model/profile_failure.dart';
+import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
 import 'package:marten/martencore/core_interface/core_interface.dart';
 import 'package:marten/martencore/marten_core_service.dart';
@@ -163,6 +169,19 @@ final class _ValidatingMartenCoreService extends MartenCoreService {
       }, (error, stackTrace) => error.toString());
 }
 
+final class _FixedActiveProfileNotifier extends ActiveProfile {
+  _FixedActiveProfileNotifier(this.profile);
+
+  final ProfileEntity? profile;
+
+  @override
+  Stream<ProfileEntity?> build() => Stream.value(profile);
+}
+
+Future<void> _awaitActiveProfile(ProviderContainer container) async {
+  await container.read(activeProfileProvider.future).timeout(const Duration(seconds: 1));
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -267,7 +286,7 @@ void main() {
       );
 
       await repository.init().run();
-      final foreground = await repository.upsertRemote('https://example.test/subscription', validate: true).run();
+      final foreground = await repository.upsertRemote('https://example.test/subscription').run();
       foreground.match((failure) => fail('foreground refresh failed: $failure'), (_) {});
 
       final afterForeground = await ProfileDao(database).getByUrl('https://example.test/subscription');
@@ -322,36 +341,56 @@ void main() {
     },
   );
 
-  test('repairs a corrupt canonical profile from its encrypted last-good copy', () async {
-    final parser = ProfileParser(ref: _RecordingRef(container), httpClient: httpClient);
-    final paths = ProfilePathResolver(directory);
-    final repository = ProfileRepositoryImpl(
-      profileDataSource: ProfileDao(database),
-      profilePathResolver: paths,
-      profileParser: parser,
-      deviceIdentity: identity,
-      readSingbox: () => throw StateError('config recovery must not construct sing-box'),
-      readConfigOptionRepository: () => throw StateError('config recovery must not read settings'),
-    );
-    await repository.init().run();
-    final inserted = await repository.upsertRemote('https://example.test/recover-from-backup', validate: false).run();
-    inserted.match((failure) => fail('profile insertion failed: $failure'), (_) {});
-    final profile = await ProfileDao(database).getByUrl('https://example.test/recover-from-backup');
-    expect(profile, isNotNull);
-    final canonical = paths.file(profile!.id);
-    final backup = paths.backupFile(profile.id);
-    final expected = await ProfileCrypto.decryptFile(canonical, identity.clientSecret);
-    final backupContents = await backup.readAsString();
-    expect(ProfileCrypto.isEncrypted(backupContents), isTrue);
-    expect(await ProfileCrypto.decryptFile(backup, identity.clientSecret), expected);
+  group('last-good backup repair', () {
+    for (final damage in ['missing', 'truncated', 'wrong-key']) {
+      test('remote canonical $damage restores exact encrypted backup without downloading', () async {
+        final parser = ProfileParser(ref: _RecordingRef(container), httpClient: httpClient);
+        final paths = ProfilePathResolver(directory);
+        final repository = ProfileRepositoryImpl(
+          profileDataSource: ProfileDao(database),
+          profilePathResolver: paths,
+          profileParser: parser,
+          deviceIdentity: identity,
+          readSingbox: () => throw StateError('repair must not construct sing-box'),
+          readConfigOptionRepository: () => throw StateError('repair must not read settings'),
+        );
+        await repository.init().run();
+        const url = 'https://example.test/recover-from-backup';
+        final inserted = await repository.upsertRemote(url, validate: false).run();
+        inserted.match((failure) => fail('profile insertion failed: $failure'), (_) {});
+        final profile = await ProfileDao(database).getByUrl(url);
+        expect(profile, isNotNull);
+        final canonical = paths.file(profile!.id);
+        final backup = paths.backupFile(profile.id);
+        final expected = await ProfileCrypto.decryptFile(canonical, identity.clientSecret);
+        final backupBefore = await backup.readAsString();
+        final downloadsBefore = httpClient.downloads;
+        expect(ProfileCrypto.isEncrypted(backupBefore), isTrue);
+        switch (damage) {
+          case 'missing':
+            await canonical.delete();
+          case 'truncated':
+            await canonical.writeAsString('truncated encrypted profile');
+          case 'wrong-key':
+            await ProfileCrypto.encryptContentToFile(canonical, expected, 'incorrect-secret');
+        }
 
-    await canonical.writeAsString('truncated encrypted profile');
-    final result = await repository.getRawConfig(profile.id).run();
+        final result = await repository.getRawConfig(profile.id).run();
 
-    result.match((failure) => fail('profile recovery failed: $failure'), (raw) => expect(raw, expected));
-    expect(await ProfileCrypto.decryptFile(canonical, identity.clientSecret), expected);
-    expect(ProfileCrypto.isEncrypted(await canonical.readAsString()), isTrue);
-    expect(await ProfileCrypto.decryptFile(backup, identity.clientSecret), expected);
+        result.match((failure) => fail('profile recovery failed: $failure'), (raw) => expect(raw, expected));
+        expect(await ProfileCrypto.decryptFile(canonical, identity.clientSecret), expected);
+        expect(ProfileCrypto.isEncrypted(await canonical.readAsString()), isTrue);
+        expect(await backup.readAsString(), backupBefore, reason: 'repair cannot rewrite its last-good source');
+        expect(await ProfileCrypto.decryptFile(backup, identity.clientSecret), expected);
+        expect(httpClient.downloads, downloadsBefore);
+        final repeated = await repository.getRawConfig(profile.id).run();
+        repeated.match(
+          (failure) => fail('repaired profile must remain readable: $failure'),
+          (raw) => expect(raw, expected),
+        );
+        expect(httpClient.downloads, downloadsBefore);
+      });
+    }
   });
 
   test('foreground core canonicalization writes parsed plaintext only to cache scratch', () async {
@@ -385,7 +424,7 @@ void main() {
 {"outbounds":[{"type":"vless","tag":"foreground-source","server":"source.example.test","server_port":443}]}
 ''';
 
-    final refreshed = await repository.refreshRemote(profile, validate: true).run();
+    final refreshed = await repository.refreshRemote(profile).run();
 
     refreshed.match((failure) => fail('foreground canonicalization failed: $failure'), (_) {});
     expect(core.parsedOutputPath, isNotNull);
@@ -441,6 +480,11 @@ void main() {
     expect(httpClient.downloads, initialDownloadCount + 1, reason: 'concurrent readers should share one repair');
     gate.complete();
     final results = await Future.wait([firstRead, secondRead]);
+    expect(
+      httpClient.downloads,
+      initialDownloadCount + 1,
+      reason: 'all completed readers must share the same repair download',
+    );
     httpClient.downloadStarted = null;
     httpClient.downloadGate = null;
 
@@ -495,6 +539,252 @@ void main() {
     result.match((failure) => fail('local profile recovery failed: $failure'), (content) => expect(content, raw));
     expect(await ProfileCrypto.decryptFile(canonical, identity.clientSecret), raw);
     expect(httpClient.downloads, 0, reason: 'local profiles have no remote subscription to refresh');
+  });
+
+  test('macOS Home reads encrypted canonical and backup configs without subscription networking', () async {
+    const url = 'https://example.test/macos-offline-profile';
+    const storedConfig = '''
+{"outbounds":[{"type":"vless","tag":"saved-server","server":"saved.example.test","server_port":443}]}
+''';
+    final paths = ProfilePathResolver(directory);
+    final dao = ProfileDao(database);
+    final repository = ProfileRepositoryImpl(
+      profileDataSource: dao,
+      profilePathResolver: paths,
+      profileParser: ProfileParser(ref: _RecordingRef(container), httpClient: httpClient),
+      deviceIdentity: identity,
+      readSingbox: () => throw StateError('offline Home reads must not construct sing-box'),
+      readConfigOptionRepository: () => throw StateError('offline Home reads must not read settings'),
+    );
+    await repository.init().run();
+    httpClient.content = storedConfig;
+    final inserted = await repository.upsertRemote(url, validate: false).run();
+    inserted.match((failure) => fail('profile insertion failed: $failure'), (_) {});
+    final entry = await dao.getByUrl(url);
+    expect(entry, isNotNull);
+    final profile = entry!.toEntity() as RemoteProfileEntity;
+    final canonical = paths.file(profile.id);
+    final backup = paths.backupFile(profile.id);
+    final downloadsAfterInsert = httpClient.downloads;
+
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+    final homeContainer = ProviderContainer(
+      overrides: [
+        deviceIdentityProvider.overrideWith((_) => Future.value(identity)),
+        httpClientProvider.overrideWithValue(httpClient),
+        sharedPreferencesProvider.overrideWith((_) => Future.value(preferences)),
+        dbProvider.overrideWithValue(database),
+        profileRepositoryProvider.overrideWith((_) => Future.value(repository)),
+        activeProfileProvider.overrideWith(() => _FixedActiveProfileNotifier(profile)),
+      ],
+    );
+    addTearDown(homeContainer.dispose);
+    final outboundProvider = localOutboundsByProfileProvider(profile.id);
+    final outboundSubscription = homeContainer.listen(outboundProvider, (_, _) {});
+    addTearDown(outboundSubscription.close);
+
+    await _awaitActiveProfile(homeContainer);
+    final canonicalOutbounds = await homeContainer.read(outboundProvider.future).timeout(const Duration(seconds: 3));
+    expect(canonicalOutbounds.map((outbound) => outbound.tag), ['saved-server']);
+    expect(httpClient.downloads, downloadsAfterInsert);
+    expect(ProfileCrypto.isEncrypted(await canonical.readAsString()), isTrue);
+    expect(ProfileCrypto.isEncrypted(await backup.readAsString()), isTrue);
+
+    await canonical.delete();
+    homeContainer.invalidate(outboundProvider);
+    final backupOutbounds = await homeContainer.read(outboundProvider.future).timeout(const Duration(seconds: 3));
+
+    expect(backupOutbounds.map((outbound) => outbound.tag), ['saved-server']);
+    expect(
+      httpClient.downloads,
+      downloadsAfterInsert,
+      reason: 'restoring a local backup must not request its subscription',
+    );
+    expect(ProfileCrypto.isEncrypted(await canonical.readAsString()), isTrue);
+    expect(await ProfileCrypto.decryptFile(canonical, identity.clientSecret), storedConfig.trim());
+  });
+
+  test('macOS Home fails locally for missing or corrupt copies and never joins a pending network repair', () async {
+    const url = 'https://example.test/macos-missing-profile';
+    const refreshedConfig = '''
+{"outbounds":[{"type":"vless","tag":"repaired-server","server":"repaired.example.test","server_port":443}]}
+''';
+    final paths = ProfilePathResolver(directory);
+    final dao = ProfileDao(database);
+    final repository = ProfileRepositoryImpl(
+      profileDataSource: dao,
+      profilePathResolver: paths,
+      profileParser: ProfileParser(ref: _RecordingRef(container), httpClient: httpClient),
+      deviceIdentity: identity,
+      readSingbox: () => throw StateError('offline Home reads must not construct sing-box'),
+      readConfigOptionRepository: () => throw StateError('offline Home reads must not read settings'),
+    );
+    await repository.init().run();
+    final inserted = await repository.upsertRemote(url, validate: false).run();
+    inserted.match((failure) => fail('profile insertion failed: $failure'), (_) {});
+    final entry = await dao.getByUrl(url);
+    expect(entry, isNotNull);
+    final profile = entry!.toEntity() as RemoteProfileEntity;
+    final canonical = paths.file(profile.id);
+    final backup = paths.backupFile(profile.id);
+    await canonical.delete();
+    await backup.delete();
+
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+    final homeContainer = ProviderContainer(
+      overrides: [
+        deviceIdentityProvider.overrideWith((_) => Future.value(identity)),
+        httpClientProvider.overrideWithValue(httpClient),
+        sharedPreferencesProvider.overrideWith((_) => Future.value(preferences)),
+        dbProvider.overrideWithValue(database),
+        profileRepositoryProvider.overrideWith((_) => Future.value(repository)),
+        activeProfileProvider.overrideWith(() => _FixedActiveProfileNotifier(profile)),
+      ],
+    );
+    addTearDown(homeContainer.dispose);
+    final provider = localOutboundsByProfileProvider(profile.id);
+    final providerSubscription = homeContainer.listen(provider, (_, _) {});
+    addTearDown(providerSubscription.close);
+    final initialDownloads = httpClient.downloads;
+    await _awaitActiveProfile(homeContainer);
+
+    await expectLater(
+      homeContainer.read(provider.future).timeout(const Duration(seconds: 3)),
+      throwsA(isA<ProfileFailure>()),
+    );
+    expect(
+      httpClient.downloads,
+      initialDownloads,
+      reason: 'a missing local snapshot must not start subscription recovery',
+    );
+
+    final started = Completer<void>();
+    final gate = Completer<void>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete();
+    });
+    httpClient.content = refreshedConfig;
+    httpClient.downloadStarted = started;
+    httpClient.downloadGate = gate;
+    final defaultRepair = repository.getRawConfig(profile.id).run();
+    addTearDown(() async {
+      if (!gate.isCompleted) gate.complete();
+      await defaultRepair.timeout(const Duration(seconds: 5));
+    });
+    await started.future.timeout(const Duration(seconds: 3));
+
+    homeContainer.invalidate(provider);
+    await expectLater(
+      homeContainer.read(provider.future).timeout(const Duration(seconds: 1)),
+      throwsA(isA<ProfileFailure>()),
+      reason: 'Home must return the terminal local failure instead of joining the pending default repair',
+    );
+    expect(
+      httpClient.downloads,
+      initialDownloads + 1,
+      reason: 'only the separately requested default repair may use the network',
+    );
+
+    gate.complete();
+    final repaired = await defaultRepair;
+    repaired.match((failure) => fail('default repair failed: $failure'), (raw) => expect(raw, refreshedConfig.trim()));
+    httpClient.downloadStarted = null;
+    httpClient.downloadGate = null;
+
+    await canonical.writeAsString('unreadable canonical profile');
+    await backup.writeAsString('unreadable backup profile');
+    homeContainer.invalidate(provider);
+    await expectLater(
+      homeContainer.read(provider.future).timeout(const Duration(seconds: 3)),
+      throwsA(isA<ProfileFailure>()),
+    );
+    expect(httpClient.downloads, initialDownloads + 1, reason: 'corrupt local copies must also fail without a retry');
+  });
+
+  test('macOS Home keeps saved servers visible while an explicit refresh is pending and after it fails', () async {
+    const url = 'https://example.test/macos-refresh-pending';
+    const storedConfig = '''
+{"outbounds":[{"type":"vless","tag":"last-good-server","server":"last-good.example.test","server_port":443}]}
+''';
+    final paths = ProfilePathResolver(directory);
+    final dao = ProfileDao(database);
+    final repository = ProfileRepositoryImpl(
+      profileDataSource: dao,
+      profilePathResolver: paths,
+      profileParser: ProfileParser(ref: _RecordingRef(container), httpClient: httpClient),
+      deviceIdentity: identity,
+      readSingbox: () => throw StateError('offline Home reads must not construct sing-box'),
+      readConfigOptionRepository: () => throw StateError('offline Home reads must not read settings'),
+    );
+    await repository.init().run();
+    httpClient.content = storedConfig;
+    final inserted = await repository.upsertRemote(url, validate: false).run();
+    inserted.match((failure) => fail('profile insertion failed: $failure'), (_) {});
+    final entry = await dao.getByUrl(url);
+    expect(entry, isNotNull);
+    final profile = entry!.toEntity() as RemoteProfileEntity;
+    final canonical = paths.file(profile.id);
+    final backup = paths.backupFile(profile.id);
+    await canonical.delete();
+
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+    final homeContainer = ProviderContainer(
+      overrides: [
+        deviceIdentityProvider.overrideWith((_) => Future.value(identity)),
+        httpClientProvider.overrideWithValue(httpClient),
+        sharedPreferencesProvider.overrideWith((_) => Future.value(preferences)),
+        dbProvider.overrideWithValue(database),
+        profileRepositoryProvider.overrideWith((_) => Future.value(repository)),
+        activeProfileProvider.overrideWith(() => _FixedActiveProfileNotifier(profile)),
+      ],
+    );
+    addTearDown(homeContainer.dispose);
+    final outboundProvider = localOutboundsByProfileProvider(profile.id);
+    final outboundSubscription = homeContainer.listen(outboundProvider, (_, _) {});
+    addTearDown(outboundSubscription.close);
+    await _awaitActiveProfile(homeContainer);
+
+    final initialDownloads = httpClient.downloads;
+    final started = Completer<void>();
+    final gate = Completer<void>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete();
+    });
+    httpClient.content = '''
+{"outbounds":[{"type":"vless","tag":"failed-new-server","server":"new.example.test","server_port":443}]}
+''';
+    httpClient.downloadStarted = started;
+    httpClient.downloadGate = gate;
+    httpClient.failOnDownloadNumber = initialDownloads + 1;
+    final refresh = repository.refreshRemote(profile, validate: false).run();
+    addTearDown(() async {
+      if (!gate.isCompleted) gate.complete();
+      await refresh.timeout(const Duration(seconds: 5));
+    });
+    await started.future.timeout(const Duration(seconds: 3));
+
+    final duringRefresh = await homeContainer.read(outboundProvider.future).timeout(const Duration(seconds: 3));
+    expect(duringRefresh.map((outbound) => outbound.tag), ['last-good-server']);
+    expect(httpClient.downloads, initialDownloads + 1);
+    expect(ProfileCrypto.isEncrypted(await canonical.readAsString()), isTrue);
+    expect(await ProfileCrypto.decryptFile(backup, identity.clientSecret), storedConfig.trim());
+
+    gate.complete();
+    expect((await refresh).isLeft(), isTrue, reason: 'the explicit refresh is scripted to fail');
+    homeContainer.invalidate(outboundProvider);
+    final afterFailure = await homeContainer.read(outboundProvider.future).timeout(const Duration(seconds: 3));
+    expect(afterFailure.map((outbound) => outbound.tag), ['last-good-server']);
+    expect(await ProfileCrypto.decryptFile(canonical, identity.clientSecret), storedConfig.trim());
+    expect(await ProfileCrypto.decryptFile(backup, identity.clientSecret), storedConfig.trim());
+    httpClient.downloadStarted = null;
+    httpClient.downloadGate = null;
+    httpClient.failOnDownloadNumber = null;
   });
 
   test('a late cancelled refresh cannot replace the transaction target or last-good backup', () async {
@@ -680,12 +970,11 @@ void main() {
       await started.future;
       final deleted = await repository.deleteById(remoteProfile.id, false).run();
       deleted.match((failure) => fail('profile deletion failed: $failure'), (_) {});
-      expect((await dao.getById(remoteProfile.id)), isNull);
+      expect(await dao.getById(remoteProfile.id), isNull);
       expect(await canonical.exists(), isFalse);
       expect(await backup.exists(), isFalse);
       gate.complete();
       expect((await refresh).isLeft(), isTrue);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(await dao.getById(remoteProfile.id), isNull);
       expect(await canonical.exists(), isFalse);
       expect(await backup.exists(), isFalse);

@@ -3,20 +3,31 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('AppProxyDao.getActivePackages reads active app packages without installed-app scan', () {
+  test('AppProxyDao.getActivePackages reads active selections without installed-app enumeration', () {
     final source = File('lib/features/per_app_proxy/data/app_proxy_data_source.dart').readAsStringSync();
-    final getActivePackages = _extractFunctionBody(
-      source,
-      'Future<List<String>> getActivePackages({required AppProxyMode mode})',
-    );
+    final activePackagesQuery = _extractFunctionBody(source, 'Selectable<String> _activePackages(AppProxyMode mode)');
 
-    expect(getActivePackages.contains('isForceDeselectionSet'), isTrue);
-    expect(getActivePackages, isNot(contains('InstalledApps')));
     expect(
-      getActivePackages.contains('query.where(appProxyEntries.mode.equalsValue(mode) & isForceDeselectionSet.not())'),
-      isTrue,
+      source,
+      contains('Future<List<String>> getActivePackages({required AppProxyMode mode}) => _activePackages(mode).get();'),
     );
-    expect(getActivePackages, isNot(contains('phonePkgs')));
+    expect(activePackagesQuery, contains('isForceDeselectionSet'));
+    expect(activePackagesQuery, isNot(contains('InstalledApps')));
+    expect(
+      activePackagesQuery,
+      contains('query.where(appProxyEntries.mode.equalsValue(mode) & isForceDeselectionSet.not())'),
+    );
+    expect(activePackagesQuery, isNot(contains('phonePkgs')));
+  });
+
+  test('per-app selection watcher reads saved selections without querying PackageManager', () {
+    final source = File('lib/features/per_app_proxy/overview/per_app_proxy_notifier.dart').readAsStringSync();
+    final build = _extractFunctionBody(source, 'Stream<Map<String, int>> build(AppProxyMode? mode)');
+
+    expect(build, contains('watchAll(mode: mode)'));
+    expect(build, isNot(contains('InstalledApps')));
+    expect(build, isNot(contains('getInstalledApps')));
+    expect(build, isNot(contains('phonePkgs')));
   });
 
   test('Per-app notifier syncs native package lists after each mutation', () {
@@ -87,10 +98,11 @@ void main() {
 
   test('mode switch synchronizes the selected mode before persisting preference', () {
     final source = File('lib/features/per_app_proxy/overview/per_app_proxy_page.dart').readAsStringSync();
-    final switchMode = _extractCallbackBody(source, 'onSelected: (e) async {');
+    expect(source, contains('PerAppProxyModeMenu('));
+    final switchMode = _extractCallbackBody(source, 'onChanged: (newMode) async {');
 
     final sync = switchMode.indexOf('syncNativeSelection();');
-    final updateMode = switchMode.indexOf('Preferences.perAppProxyMode.notifier).update(e);');
+    final updateMode = switchMode.indexOf('Preferences.perAppProxyMode.notifier).update(newMode);');
 
     expect(sync, greaterThan(-1));
     expect(updateMode, greaterThan(-1));
@@ -101,7 +113,7 @@ void main() {
 String _extractFunctionBody(String source, String signature) {
   final start = source.indexOf(signature);
   expect(start, isNot(-1));
-  var openBrace = source.indexOf('{', start + signature.length);
+  final openBrace = source.indexOf('{', start + signature.length);
   final semicolon = source.indexOf(';', start + signature.length);
   if (openBrace != -1 && semicolon != -1 && semicolon < openBrace) {
     final nextStart = source.indexOf(signature, start + signature.length);

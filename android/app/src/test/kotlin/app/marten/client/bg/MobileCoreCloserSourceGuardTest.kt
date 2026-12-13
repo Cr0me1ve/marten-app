@@ -22,11 +22,12 @@ class MobileCoreCloserSourceGuardTest {
             source.indexOf("fun closeAsync"),
         )
 
-        val cancelStart = worker.indexOf("Mobile.cancelStart()")
+        val cancelStart = worker.indexOf("Mobile.cancelStart(trace)")
         val lifecycleRun = worker.indexOf("MobileCoreLifecycle.run")
-        val exactClose = worker.indexOf("Mobile.close(4L)")
+        val exactClose = worker.indexOf("Mobile.close(4L, trace)")
         assertTrue("close worker must cancel an in-flight native start", cancelStart >= 0)
-        assertTrue("close worker must serialize the exact native close", lifecycleRun > cancelStart && exactClose > lifecycleRun)
+        assertTrue("close worker must serialize the traced exact native close", lifecycleRun > cancelStart && exactClose > lifecycleRun)
+        assertTrue("native close must remain inside the lifecycle barrier", worker.indexOf("trace.call(RecoveryTrace.Stage.CORE_CLOSE)") in (lifecycleRun + 1) until exactClose)
     }
 
     @Test

@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import app.marten.client.Application
 import app.marten.core.libbox.InterfaceUpdateListener
+import app.marten.core.libbox.Libbox
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,9 +14,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.NetworkInterface
+
+/** Carries physical Network identity across the isolated core's Binder bridge. */
+internal interface NetworkEpochInterfaceListener : InterfaceUpdateListener {
+    fun updateDefaultInterfaceForNetwork(name: String, index: Int, epoch: Long)
+}
 
 object DefaultNetworkMonitor {
     private const val TAG = "DefaultNetworkMonitor"
@@ -23,6 +28,7 @@ object DefaultNetworkMonitor {
     private const val MISSING_NETWORK_RECONCILIATION_INTERVAL_MS = 500L
     private const val MISSING_NETWORK_RECONCILIATION_MAX_ATTEMPTS = 6
     private const val SOCKET_REJECTION_QUARANTINE_MS = 2_000L
+    private const val INTERFACE_PUBLICATION_TIMEOUT_MS = 4_000L
 
     private class MonitorRegistration(
         val ownerToken: Long,
@@ -33,13 +39,15 @@ object DefaultNetworkMonitor {
         val ownerToken: Long,
         val listener: InterfaceUpdateListener,
     ) {
-        var lastDelivered: InterfaceAddress? = null
+        var lastDelivered: InterfaceDelivery? = null
     }
 
     private data class InterfaceAddress(
         val name: String,
         val index: Int,
     )
+
+    private data class InterfaceDelivery(val epoch: Long, val address: InterfaceAddress)
 
     private data class NetworkPublication(
         val accepted: Boolean,
@@ -57,6 +65,10 @@ object DefaultNetworkMonitor {
     private var activeRegistration: MonitorRegistration? = null
     private var interfaceListenerRegistration: InterfaceListenerRegistration? = null
     private var interfaceUpdateToken = 0L
+    // Monotonic across registrations; unlike interface name/index, this also
+    // distinguishes a replacement Network on the same physical interface.
+    private var physicalNetworkEpoch = 0L
+    private var interfaceUpdateCompletion = CompletableDeferred<Boolean>()
     private var missingNetworkRecoveryToken = 0L
     private var missingNetworkRecoveryInFlight = false
     private var missingNetworkRecoveryExhausted = false
@@ -77,7 +89,8 @@ object DefaultNetworkMonitor {
                 networkObservationRevision += 1L
                 activeRegistration = registration
                 defaultNetwork = null
-                interfaceUpdateToken++
+                physicalNetworkEpoch++
+                supersedeInterfaceUpdateLocked()
                 missingNetworkRecoveryToken++
                 missingNetworkRecoveryInFlight = false
                 missingNetworkRecoveryExhausted = false
@@ -133,7 +146,7 @@ object DefaultNetworkMonitor {
                 previousObservationWaiter = networkObservationWaiter
                 networkObservationWaiter = CompletableDeferred()
                 networkObservationRevision += 1L
-                interfaceUpdateToken++
+                supersedeInterfaceUpdateLocked()
                 missingNetworkRecoveryToken++
                 missingNetworkRecoveryInFlight = false
                 missingNetworkRecoveryExhausted = false
@@ -166,6 +179,46 @@ object DefaultNetworkMonitor {
             if (activeRegistration?.ownerToken != ownerToken) null
             else StartupNetworkObservation(DefaultNetworkListener.isUsable(defaultNetwork), networkObservationWaiter)
         }
+    }
+
+    internal fun currentNetworkEpoch(ownerToken: Long): Long? = synchronized(ownershipLock) {
+        physicalNetworkEpoch.takeIf { activeRegistration?.ownerToken == ownerToken }
+    }
+
+    internal fun currentNetworkEpoch(ownerToken: Long, expectedNetwork: Network?): Long? =
+        synchronized(ownershipLock) {
+            physicalNetworkEpoch.takeIf {
+                activeRegistration?.ownerToken == ownerToken && defaultNetwork == expectedNetwork
+            }
+        }
+
+    /** Waits only during admission/recovery; stable sessions schedule no work. */
+    internal suspend fun awaitInterfaceUpdate(ownerToken: Long, epoch: Long): Boolean {
+        val completion = synchronized(ownershipLock) {
+            if (activeRegistration?.ownerToken != ownerToken ||
+                interfaceListenerRegistration?.ownerToken != ownerToken ||
+                physicalNetworkEpoch != epoch || defaultNetwork == null
+            ) return false
+            interfaceUpdateCompletion
+        }
+        val published = withTimeoutOrNull(INTERFACE_PUBLICATION_TIMEOUT_MS) { completion.await() } == true
+        if (!published) {
+            val retryNetwork = synchronized(ownershipLock) {
+                defaultNetwork.takeIf {
+                    activeRegistration?.ownerToken == ownerToken && physicalNetworkEpoch == epoch
+                }
+            }
+            // Only a caller already performing bounded admission/recovery can
+            // retry a missed readiness callback. There is no idle retry job.
+            if (retryNetwork != null) scheduleDefaultInterfaceUpdate(retryNetwork)
+        }
+        return published
+    }
+
+    private fun supersedeInterfaceUpdateLocked() {
+        interfaceUpdateToken++
+        interfaceUpdateCompletion.complete(false)
+        interfaceUpdateCompletion = CompletableDeferred()
     }
 
     internal fun observationRevision(ownerToken: Long): Long? = synchronized(ownershipLock) {
@@ -241,6 +294,7 @@ object DefaultNetworkMonitor {
                 rejectedSocketNetwork = rejectedNetwork
                 rejectedSocketNetworkAtElapsed = SystemClock.elapsedRealtime()
                 defaultNetwork = null
+                physicalNetworkEpoch++
                 networkObservationRevision += 1L
                 observationWaiter = networkObservationWaiter
                 networkObservationWaiter = CompletableDeferred()
@@ -291,7 +345,7 @@ object DefaultNetworkMonitor {
             synchronized(ownershipLock) {
                 if (activeRegistration?.ownerToken == ownerToken) {
                     interfaceListenerRegistration = registration
-                    interfaceUpdateToken++
+                    supersedeInterfaceUpdateLocked()
                     installed = true
                 }
             }
@@ -306,7 +360,7 @@ object DefaultNetworkMonitor {
             val registration = interfaceListenerRegistration
             if (registration?.ownerToken != ownerToken || registration.listener !== expectedListener) return
             interfaceListenerRegistration = null
-            interfaceUpdateToken++
+            supersedeInterfaceUpdateLocked()
         }
     }
 
@@ -320,7 +374,7 @@ object DefaultNetworkMonitor {
         synchronized(ownershipLock) {
             if (interfaceListenerRegistration?.ownerToken != ownerToken) return
             interfaceListenerRegistration = null
-            interfaceUpdateToken++
+            supersedeInterfaceUpdateLocked()
         }
     }
 
@@ -343,6 +397,7 @@ object DefaultNetworkMonitor {
         ServiceLifecycleOwnership.runIfCurrent(registration.ownerToken) {
             synchronized(ownershipLock) {
                 if (activeRegistration === registration) {
+                    if (defaultNetwork != network) physicalNetworkEpoch++
                     defaultNetwork = network
                     networkObservationRevision += 1L
                     observationWaiter = networkObservationWaiter
@@ -457,55 +512,53 @@ object DefaultNetworkMonitor {
     private fun scheduleDefaultInterfaceUpdate(newNetwork: Network?) {
         var registration: InterfaceListenerRegistration? = null
         var token = 0L
+        var epoch = 0L
+        var completion: CompletableDeferred<Boolean>? = null
         val ownerToken = synchronized(ownershipLock) {
             interfaceListenerRegistration?.ownerToken
         } ?: return
         ServiceLifecycleOwnership.runIfCurrent(ownerToken) {
             synchronized(ownershipLock) {
                 val current = interfaceListenerRegistration
-                if (current?.ownerToken == ownerToken && activeRegistration?.ownerToken == ownerToken) {
+                if (current?.ownerToken == ownerToken && activeRegistration?.ownerToken == ownerToken &&
+                    defaultNetwork == newNetwork
+                ) {
                     registration = current
-                    token = ++interfaceUpdateToken
+                    supersedeInterfaceUpdateLocked()
+                    token = interfaceUpdateToken
+                    epoch = physicalNetworkEpoch
+                    completion = interfaceUpdateCompletion
                 }
             }
         }
         val expectedRegistration = registration ?: return
+        val publication = completion ?: return
 
         // ConnectivityManager callbacks are allowed to arrive on the main
         // thread. Resolving the interface and crossing the gomobile boundary
         // must never run there. A monotonically increasing token also folds a
         // callback burst into the newest observable network state.
         monitorScope.launch {
-            var network = newNetwork
-            var address = resolveInterfaceAddress(network)
-            if (address == null) {
-                delay(MISSING_INTERFACE_CONFIRMATION_DELAY_MS)
-                network = runCatching {
-                    withTimeout(MISSING_INTERFACE_CONFIRMATION_DELAY_MS) {
-                        DefaultNetworkListener.get()
-                    }
-                }.getOrNull()
-                address = resolveInterfaceAddress(network)
-            }
-
-            if (network != null) {
-                ServiceLifecycleOwnership.runIfCurrent(expectedRegistration.ownerToken) {
-                    synchronized(ownershipLock) {
-                        if (
-                            token == interfaceUpdateToken &&
-                            interfaceListenerRegistration === expectedRegistration &&
-                            activeRegistration?.ownerToken == expectedRegistration.ownerToken
-                        ) {
-                            defaultNetwork = network
-                        }
-                    }
+            try {
+                var address = resolveInterfaceAddress(newNetwork)
+                if (address == null) {
+                    delay(MISSING_INTERFACE_CONFIRMATION_DELAY_MS)
+                    // Never substitute another Network here without publishing
+                    // its identity to the service and allocating a new epoch.
+                    address = resolveInterfaceAddress(newNetwork)
                 }
+                // Missing link properties do not turn a live Network into an
+                // offline binding for this epoch. Wait for readiness instead.
+                if (newNetwork != null && address == null) return@launch
+                publishInterfaceAddress(
+                    expectedRegistration = expectedRegistration,
+                    token = token,
+                    delivery = InterfaceDelivery(epoch, address ?: InterfaceAddress("", -1)),
+                    completion = publication,
+                )
+            } finally {
+                publication.complete(false)
             }
-            publishInterfaceAddress(
-                expectedRegistration = expectedRegistration,
-                token = token,
-                address = address ?: InterfaceAddress("", -1),
-            )
         }
     }
 
@@ -532,36 +585,62 @@ object DefaultNetworkMonitor {
     private suspend fun publishInterfaceAddress(
         expectedRegistration: InterfaceListenerRegistration,
         token: Long,
-        address: InterfaceAddress,
+        delivery: InterfaceDelivery,
+        completion: CompletableDeferred<Boolean>,
     ) {
         interfaceUpdateMutex.withLock {
             var listener: InterfaceUpdateListener? = null
+            var bindingChanged = false
+            var changedBindingObserver: ((Network?) -> Unit)? = null
+            var changedBindingNetwork: Network? = null
             ServiceLifecycleOwnership.runIfCurrent(expectedRegistration.ownerToken) {
                 synchronized(ownershipLock) {
                     if (
                         token == interfaceUpdateToken &&
                         interfaceListenerRegistration === expectedRegistration &&
                         activeRegistration?.ownerToken == expectedRegistration.ownerToken &&
-                        expectedRegistration.lastDelivered != address
+                        physicalNetworkEpoch == delivery.epoch
                     ) {
-                        expectedRegistration.lastDelivered = address
-                        listener = expectedRegistration.listener
+                        val previous = expectedRegistration.lastDelivered
+                        if (previous?.epoch == delivery.epoch && previous.address != delivery.address) {
+                            // A changed actual binding also needs its own epoch,
+                            // even when Android retains the Network object.
+                            physicalNetworkEpoch++
+                            bindingChanged = true
+                            changedBindingObserver = activeRegistration?.observer
+                            changedBindingNetwork = defaultNetwork
+                        } else if (previous == delivery) {
+                            completion.complete(delivery.address.index >= 0)
+                        } else {
+                            listener = expectedRegistration.listener
+                        }
                     }
                 }
             }
+            if (bindingChanged) {
+                scheduleDefaultInterfaceUpdate(changedBindingNetwork)
+                changedBindingObserver?.invoke(changedBindingNetwork)
+                return@withLock
+            }
             val currentListener = listener ?: return@withLock
+            val address = delivery.address
             runCatching {
-                currentListener.updateDefaultInterface(address.name, address.index)
-            }.onFailure { error ->
+                if (currentListener is NetworkEpochInterfaceListener) {
+                    currentListener.updateDefaultInterfaceForNetwork(address.name, address.index, delivery.epoch)
+                } else {
+                    Libbox.updateDefaultInterfaceForNetwork(currentListener, address.name, address.index, delivery.epoch)
+                }
+            }.onSuccess {
                 synchronized(ownershipLock) {
-                    if (
-                        interfaceListenerRegistration === expectedRegistration &&
-                        expectedRegistration.lastDelivered == address
+                    if (interfaceListenerRegistration === expectedRegistration &&
+                        token == interfaceUpdateToken && physicalNetworkEpoch == delivery.epoch
                     ) {
-                        expectedRegistration.lastDelivered = null
+                        expectedRegistration.lastDelivered = delivery
+                        completion.complete(address.index >= 0)
                     }
                 }
-                Log.w(TAG, "failed to publish default interface ${address.name}/${address.index}", error)
+            }.onFailure {
+                Log.w(TAG, "failed to publish default interface")
             }
         }
     }

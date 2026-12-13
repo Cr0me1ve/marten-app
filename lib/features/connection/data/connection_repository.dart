@@ -1,14 +1,28 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:fixnum/fixnum.dart';
 import 'package:fpdart/fpdart.dart';
+import 'package:grpc/grpc.dart' show CallOptions;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/crypto/profile_crypto.dart';
 import 'package:marten/core/device/device_identity.dart';
 import 'package:marten/core/model/directories.dart';
+import 'package:marten/core/network/strict_vpn_egress_gate.dart';
+import 'package:marten/core/network/windows_vpn_protection.dart';
+import 'package:marten/core/preferences/general_preferences.dart';
+import 'package:marten/core/preferences/preferences_provider.dart';
 import 'package:marten/core/utils/exception_handler.dart';
+import 'package:marten/features/auto_start/notifier/desktop_startup_route.dart';
 import 'package:marten/features/captcha/data/captcha_notifier.dart';
+import 'package:marten/features/connection/data/continuity_config.dart';
+import 'package:marten/features/connection/data/continuity_preference_store.dart';
+import 'package:marten/features/connection/data/desktop_route_recovery.dart';
 import 'package:marten/features/connection/data/native_resume_config_synchronizer.dart';
+import 'package:marten/features/connection/data/protected_route_intent_store.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
+import 'package:marten/features/connection/data/selected_connection_plan.dart';
 import 'package:marten/features/connection/data/turncoat_liveness_notifier.dart';
 import 'package:marten/features/connection/model/connection_failure.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
@@ -16,7 +30,9 @@ import 'package:marten/features/home/data/local_outbounds_provider.dart';
 import 'package:marten/features/profile/data/profile_parser.dart';
 import 'package:marten/features/profile/data/profile_path_resolver.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
+import 'package:marten/features/routing/model/destination_bypass.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
+import 'package:marten/martencore/generated/v2/hcore/desktop_route.pb.dart' as native_route;
 import 'package:marten/martencore/marten_core_service.dart';
 import 'package:marten/singbox/model/core_status.dart';
 import 'package:marten/singbox/model/singbox_config_option.dart';
@@ -83,6 +99,12 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   final NativeResumeConfigSynchronizer nativeResumeConfigSynchronizer;
   final Future<String> Function(String id)? readProfileConfig;
 
+  SelectedConnectionPlan? _activePlan;
+  SelectedConnectionPlan? get selectedPlanSnapshot =>
+      _activePlan?.generation == _connectionGeneration ? _activePlan : null;
+  bool get hasVerifiedRuntime => isCoreStartedSnapshot && _startupRouteReadyController.valueOrNull == true;
+  late final _protectedIntent = ProtectedRouteIntentStore(profilePathResolver);
+
   SingboxConfigOption? _configOptionsSnapshot;
   @override
   SingboxConfigOption? get configOptionsSnapshot => _configOptionsSnapshot;
@@ -125,7 +147,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   }
 
   Future<({String? selectedTag, bool usesTurncoat})?> _matchingActiveRuntimeRoute(ProfileEntity profile) async {
-    if (!Platform.isAndroid && !Platform.isIOS) return null;
+    if (!PlatformUtils.isMobile && !PlatformUtils.isDesktop) return null;
     final generation = _connectionGeneration;
     final encryptedFile = profilePathResolver.file(profile.id);
     final preparedFile = profilePathResolver.tempFile('${profile.id}_runtime_match_${const Uuid().v4()}');
@@ -136,17 +158,31 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       final rawConfig = readConfig != null
           ? await readConfig(profile.id)
           : await ProfileCrypto.decryptFile(encryptedFile, (await readDeviceIdentity()).clientSecret);
-      final coreConfig = ProfileParser.stripMartenSubscriptionMetadata(rawConfig);
+      final (config: coreConfig, :splitTunnel) = ProfileParser.separateMartenSubscriptionMetadata(rawConfig);
       final tags = selectableOutboundTagsFromConfig(coreConfig);
-      final selectedTag = _selectedOutboundTag(profile, tags);
-      final prepared = selectedTag == null ? coreConfig : prepareConfigForSelectedOutbound(coreConfig, selectedTag);
+      final selectedTag = _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: true);
+      final plan = selectedTag == null ? null : await _resolveSelectedPlan(profile, coreConfig, rawConfig, selectedTag);
+      final bypass = await configOptionRepository.readDestinationBypass(
+        DestinationBypass.fromSubscriptionMetadata(splitTunnel),
+      );
+      final prepared = bypass.prepareConfig(
+        plan?.preparedConfig ?? coreConfig,
+        androidApps: Platform.isAndroid ? ProfileParser.androidAppRouting(splitTunnel, profile.profileOverride) : null,
+      );
       route = (
         selectedTag: selectedTag,
         usesTurncoat: selectedTag != null && selectedOutboundUsesTurncoat(prepared, selectedTag),
       );
       await preparedFile.parent.create(recursive: true);
-      await preparedFile.writeAsString(ProfileParser.stripMartenSubscriptionMetadata(prepared), flush: true);
-      matches = await singbox.matchesActiveConfigGeneration(preparedFile.path);
+      await preparedFile.writeAsString(prepared, flush: true);
+      final desiredOptions = configOptionRepository
+          .fullOptionsOverrided(profile.profileOverride)
+          .getOrElse((_) => throw StateError('desired runtime options unavailable'));
+      matches = await singbox.matchesActiveConfigGeneration(
+        preparedFile.path,
+        selectedTag: selectedTag,
+        optionsJson: desiredOptions.format(),
+      );
     } catch (_) {
       // Missing or unreadable identity must never suppress a required restart.
       matches = false;
@@ -259,7 +295,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           previous: _lastObservedCoreStatus,
           current: event,
           pending: _nativeRecoveryRouteGatePending,
-          startupVerificationInProgress: Platform.isIOS && _connectionOperationInProgress,
+          startupVerificationInProgress: (Platform.isIOS || Platform.isWindows) && _connectionOperationInProgress,
         );
         _nativeRecoveryRouteGatePending = transition.pending;
         if (transition.routeReady case final ready?) _setStartupRouteReady(ready);
@@ -308,6 +344,9 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     ProfileEntity activeProfile,
     bool disableMemoryLimit, {
     int? androidVpnStartEpoch,
+    DesktopStartupRoute? desktopStartupRoute,
+    DesktopStartupRoute? desktopRecoveryRoute,
+    void Function(DesktopStartupRoute)? onPreparedDesktopRoute,
   }) {
     final generation = _markConnectionIntent(_ConnectionIntent.start);
     return _serializedConnectionTask(
@@ -318,10 +357,20 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
               generation,
               () => _withPreparedConfig(
                 activeProfile,
-                (path, displayName) =>
-                    singbox.start(path, displayName, disableMemoryLimit, androidVpnStartEpoch: androidVpnStartEpoch),
+                (path, displayName) => singbox.start(
+                  path,
+                  displayName,
+                  disableMemoryLimit,
+                  androidVpnStartEpoch: androidVpnStartEpoch,
+                  isCurrent: Platform.isWindows ? () => !_isConnectionStale(generation) : null,
+                ),
                 generation: generation,
+                disableMemoryLimit: disableMemoryLimit,
                 androidVpnStartEpoch: androidVpnStartEpoch,
+                desktopStartupRoute: desktopStartupRoute,
+                desktopRecoveryRoute: desktopRecoveryRoute,
+                retryWindowsRoute: desktopStartupRoute != null,
+                onPreparedDesktopRoute: onPreparedDesktopRoute,
               ),
             ),
           ),
@@ -360,7 +409,13 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   }
 
   @override
-  TaskEither<ConnectionFailure, Unit> reconnect(ProfileEntity activeProfile, bool disableMemoryLimit) {
+  TaskEither<ConnectionFailure, Unit> reconnect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    DesktopStartupRoute? desktopRecoveryRoute,
+    bool retryWindowsRoute = false,
+    void Function(DesktopStartupRoute)? onPreparedDesktopRoute,
+  }) {
     final generation = _markConnectionIntent(_ConnectionIntent.start);
     return _serializedConnectionTask(
       () => _unlessConnectionStale(generation, () => applyConfigOption(activeProfile)).flatMap(
@@ -372,9 +427,14 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
             // while the background core atomically replaces its native TUN.
             // A terminal platform stop/start here would drop that owner and
             // rely only on system lockdown during an ordinary profile reload.
-            (path, displayName) =>
-                singbox.restart(path, displayName, disableMemoryLimit).mapLeft(UnexpectedConnectionFailure.new),
+            (path, displayName) => singbox
+                .restart(path, displayName, disableMemoryLimit, isCurrent: () => !_isConnectionStale(generation))
+                .mapLeft(UnexpectedConnectionFailure.new),
             generation: generation,
+            disableMemoryLimit: disableMemoryLimit,
+            desktopRecoveryRoute: desktopRecoveryRoute,
+            retryWindowsRoute: retryWindowsRoute,
+            onPreparedDesktopRoute: onPreparedDesktopRoute,
           ),
         ),
       ),
@@ -388,8 +448,50 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   }
 
   @override
-  TaskEither<ConnectionFailure, Unit> verifyConnectedRoute({bool holdStartupRouteReady = false}) {
+  TaskEither<ConnectionFailure, Unit> verifyConnectedRoute({bool holdStartupRouteReady = false}) =>
+      _verifyConnectedRoute(holdStartupRouteReady: holdStartupRouteReady);
+
+  TaskEither<ConnectionFailure, Unit> verifyWindowsRouteWatchdog() =>
+      _verifyConnectedRoute(windowsRouteWatchdog: Platform.isWindows && _configOptionsSnapshot?.enableTun == true);
+
+  TaskEither<ConnectionFailure, Unit> verifyDesktopSelectedRoute() => _verifyConnectedRoute(exactMacRoute: true);
+
+  void markDesktopRouteVerified() => _setStartupRouteReady(true);
+
+  Future<DesktopRouteObservation> observeDesktopRoute(int generation, bool refreshTransport) async {
+    final connectionGeneration = _connectionGeneration;
+    final controlGeneration = singbox.core.backgroundLifecycleGeneration;
+    try {
+      final client = singbox.core.backgroundControlClient;
+      final result = await client.recoverDesktopRoute(
+        native_route.DesktopRouteRecoveryRequest(generation: Int64(generation), refreshTransport: refreshTransport),
+        options: CallOptions(timeout: refreshTransport ? const Duration(seconds: 9) : const Duration(seconds: 2)),
+      );
+      if (_isConnectionStale(connectionGeneration) || controlGeneration != singbox.core.backgroundLifecycleGeneration) {
+        return (generation: generation, health: DesktopRouteHealth.superseded, transportRefreshed: false);
+      }
+      final health = switch (result.state) {
+        native_route.DesktopRouteState.DESKTOP_ROUTE_ACTIVE => DesktopRouteHealth.active,
+        native_route.DesktopRouteState.DESKTOP_ROUTE_TUN_FAILED => DesktopRouteHealth.tunFailed,
+        native_route.DesktopRouteState.DESKTOP_ROUTE_CORE_STOPPED => DesktopRouteHealth.coreStopped,
+        native_route.DesktopRouteState.DESKTOP_ROUTE_SUPERSEDED => DesktopRouteHealth.superseded,
+        native_route.DesktopRouteState.DESKTOP_ROUTE_PROXY_ONLY => DesktopRouteHealth.proxyOnly,
+        _ => DesktopRouteHealth.unknown,
+      };
+      return (generation: result.generation.toInt(), health: health, transportRefreshed: result.transportRefreshed);
+    } catch (error) {
+      loggy.debug('desktop route operation unavailable (${error.runtimeType})');
+      return (generation: generation, health: DesktopRouteHealth.unknown, transportRefreshed: false);
+    }
+  }
+
+  TaskEither<ConnectionFailure, Unit> _verifyConnectedRoute({
+    bool holdStartupRouteReady = false,
+    bool windowsRouteWatchdog = false,
+    bool exactMacRoute = false,
+  }) {
     return TaskEither.tryCatch(() async {
+      final generation = _connectionGeneration;
       if (holdStartupRouteReady) _setStartupRouteReady(false);
       var verified = false;
       try {
@@ -399,13 +501,32 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           // would both add latency and reproduce the old false-positive gate.
           final platformAccepted = await singbox.notifyBackgroundStarted();
           if (!platformAccepted) {
-            throw const ConnectionFailure.unexpected("Android VPN data plane did not become ready");
+            throw const ConnectionFailure.unexpected("VPN data plane did not become ready");
           }
           loggy.info('Android VPN data plane verified');
+        } else if (Platform.isMacOS) {
+          final platformAccepted = await singbox.notifyBackgroundStarted();
+          if (_isConnectionStale(generation)) {
+            throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
+          }
+          if (!platformAccepted) {
+            throw const ConnectionFailure.unexpected('macOS VPN DNS/HTTPS route proof failed');
+          }
+          if (exactMacRoute) {
+            // A successful host-network check may use a configured direct
+            // exclusion. Require the exact selected transport as well.
+            await _probeSelectedRouteHealth(exactMacRoute: true, isCancelled: () => _isConnectionStale(generation));
+          }
+          loggy.info('macOS VPN DNS/HTTPS route proof verified');
         } else {
-          final health = await _probeSelectedRouteHealth();
+          final health = await _probeSelectedRouteHealth(windowsRouteWatchdog: windowsRouteWatchdog);
+          if (windowsRouteWatchdog && _isConnectionStale(generation)) {
+            throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
+          }
           final delay = health.delay;
-          if (delay == null) {
+          if (windowsRouteWatchdog && delay == null) {
+            loggy.info('route watchdog retained Windows TUN after observing protected traffic');
+          } else if (delay == null) {
             loggy.info('route watchdog verified by ${health.source}');
           } else {
             loggy.info('route watchdog verified: ${delay}ms');
@@ -424,8 +545,12 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   @override
   TaskEither<ConnectionFailure, int> measureConnectedRouteDelay() {
     return TaskEither.tryCatch(() async {
+      final frontIsCurrent = singbox.captureFrontOperationCurrent();
+      final generation = _connectionGeneration;
+      bool isCancelled() => !frontIsCurrent() || _isConnectionStale(generation);
       final stopwatch = Stopwatch()..start();
-      final health = await _probeSelectedRouteHealth();
+      final health = await _probeSelectedRouteHealth(isCancelled: isCancelled);
+      if (isCancelled()) throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
       stopwatch.stop();
       final delay = connectedRoutePingDelay(reportedDelay: health.delay, elapsed: stopwatch.elapsedMilliseconds);
       loggy.info('manual connected-route ping verified by ${health.source}: ${delay}ms');
@@ -433,13 +558,41 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     }, (err, st) => err is ConnectionFailure ? err : ConnectionFailure.unexpected(err, st));
   }
 
-  Future<({String tag, int? delay, String source})> _probeSelectedRouteHealth() async {
+  Future<({String tag, int? delay, String source})> _probeSelectedRouteHealth({
+    bool Function()? isCancelled,
+    bool windowsRouteWatchdog = false,
+    bool exactMacRoute = false,
+  }) async {
+    if (Platform.isWindows || Platform.isLinux || (Platform.isMacOS && exactMacRoute)) {
+      final result = await singbox
+          .probeSelectedRoute(
+            _startupRouteTestGroup,
+            timeout: windowsRouteWatchdog ? _windowsRouteWatchdogRpcTimeout : _routeWatchdogUrlTestTimeout,
+            windowsRouteWatchdog: windowsRouteWatchdog,
+          )
+          .run();
+      if (isCancelled?.call() == true) throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
+      final snapshot = requireCoreOperationSuccess(result, operation: 'verify selected desktop route');
+      if (windowsRouteWatchdog && snapshot.delay == null && snapshot.testedAt == null) {
+        return (tag: snapshot.tag, delay: null, source: 'protected TUN traffic');
+      }
+      final failure = selectedRouteHealthFailure(
+        null,
+        snapshot.delay == null ? null : (tag: snapshot.tag, delay: snapshot.delay!),
+      );
+      if (failure != null) throw failure;
+      return (tag: snapshot.tag, delay: snapshot.delay, source: 'HTTPS route proof');
+    }
     final endpoint = _activeStartupEndpoint;
     final probe = await _runFreshUrlTestProbe(
       readSnapshot: () => singbox.selectedUrlTestDelaySnapshot(_startupRouteTestGroup),
       timeout: _routeWatchdogUrlTestTimeout,
       timeoutMessage: 'route watchdog timed out waiting for fresh url test result',
+      isCancelled: isCancelled,
     );
+    if (probe.cancelled || isCancelled?.call() == true) {
+      throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
+    }
     final error = probe.error;
     final selectedSnapshot = probe.snapshot;
     final ({String tag, int delay})? selectedDelay;
@@ -455,6 +608,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           selectedDelay != null &&
           !isStartupUrlTestTimeoutDelay(selectedDelay.delay)) {
         final delay = await _measureStartupEndpoint(endpoint, _connectionGeneration);
+        if (isCancelled?.call() == true) throw const ConnectionFailure.unexpected(coreOperationCancelledMessage);
         if (delay != null) {
           loggy.info('route watchdog verified by endpoint fallback: ${delay}ms');
           return (tag: endpoint.tag, delay: delay, source: 'endpoint fallback');
@@ -471,9 +625,11 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     required String timeoutMessage,
     bool Function()? isCancelled,
   }) async {
+    if (isCancelled?.call() == true) return (cancelled: true, error: null, snapshot: null);
     final deadline = DateTime.now().add(timeout);
 
     Future<UrlTestDelaySnapshot?> readWithin(Duration remaining) {
+      if (isCancelled?.call() == true) return Future.value();
       if (remaining <= Duration.zero) return Future.value();
       final readTimeout = remaining < _routeWatchdogDelaySnapshotTimeout
           ? remaining
@@ -495,12 +651,13 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       return (cancelled: false, error: timeoutMessage, snapshot: null);
     }
     final result = await singbox
-        .urlTest(_startupRouteTestGroup)
+        .urlTest(_startupRouteTestGroup, timeout: commandBudget)
         .run()
         .timeout(commandBudget, onTimeout: () => left(timeoutMessage));
     if (isCancelled?.call() == true) return (cancelled: true, error: null, snapshot: null);
 
     final error = result.match<String?>((err) => err, (_) => null);
+    if (error == coreOperationCancelledMessage) return (cancelled: true, error: null, snapshot: null);
     if (error != null) return (cancelled: false, error: error, snapshot: null);
 
     final waitBudget = deadline.difference(DateTime.now());
@@ -523,7 +680,12 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     ProfileEntity profile,
     TaskEither<ConnectionFailure, Unit> Function(String path, String displayName) action, {
     required int generation,
+    required bool disableMemoryLimit,
     int? androidVpnStartEpoch,
+    DesktopStartupRoute? desktopStartupRoute,
+    DesktopStartupRoute? desktopRecoveryRoute,
+    bool retryWindowsRoute = false,
+    void Function(DesktopStartupRoute)? onPreparedDesktopRoute,
   }) {
     return TaskEither.tryCatch(() async {
       if (_isConnectionStale(generation)) return unit;
@@ -553,160 +715,240 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
         }
         if (_isConnectionStale(generation)) return unit;
         final rawConfig = await decFile.readAsString();
-        final coreConfig = ProfileParser.stripMartenSubscriptionMetadata(rawConfig);
+        final (config: coreConfig, :splitTunnel) = ProfileParser.separateMartenSubscriptionMetadata(rawConfig);
         final tags = selectableOutboundTagsFromConfig(coreConfig);
-        final selectedTag = _selectedOutboundTag(profile, tags);
-        final selected = await _prepareSelectedOutboundAttempt(
-          profile,
-          decFile,
-          rawConfig,
-          coreConfig,
-          tags,
-          selectedTag,
-        );
-        if (_isConnectionStale(generation)) {
-          _resetStaleConnectionFeatures();
-          return unit;
-        }
-        final actionConfigFile = await _prepareNativeStartConfig(decFile);
-        if (_isConnectionStale(generation)) {
-          _resetStaleConnectionFeatures();
-          return unit;
-        }
-        singbox.beginManualBackgroundLifecycle();
-        _resetTurncoatFeatures();
-        _armTurncoatFeatures(selected.usesTurncoat, selectedTag: selected.tag);
-        _activeStartupEndpoint = selected.startupEndpoint;
-        _setStartupRouteReady(false);
-        final startupRoute = selected.tag ?? 'prepared route';
-        try {
-          final result = await action(
-            actionConfigFile.path,
-            notificationDisplayNameForSelectedOutbound(profile, selected.tag),
-          ).run();
-          if (_isConnectionStale(generation)) {
-            await _stopStaleConnectionOperation(generation);
-            return unit;
-          }
-          final value = result.match((failure) => throw failure, (success) => success);
-          if (_isConnectionStale(generation)) {
-            await _stopStaleConnectionOperation(generation);
-            return unit;
-          }
-          if (selected.tag != null) {
-            if (!await _waitForCoreStarted()) {
-              loggy.warning(
-                'core did not report started before route selection '
-                '[${selected.tag}], core state is ${singbox.currentState}',
+        final verifiedDesktopRoute = desktopStartupRoute ?? desktopRecoveryRoute;
+        final selectedTag = verifiedDesktopRoute == null
+            ? _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: retryWindowsRoute)
+            : verifiedDesktopRoute.select(
+                profile.id,
+                selectionOutboundsFromConfig(rawConfig, tags),
+                routeSelectionOrigin(profile),
               );
-              throw const ConnectionFailure.unexpected("core did not report started after launch");
+        if (verifiedDesktopRoute != null && selectedTag == null) {
+          throw const ConnectionFailure.invalidConfig('The last connected desktop route is unavailable.');
+        }
+        final selected = await _prepareSelectedOutboundAttempt(profile, rawConfig, coreConfig, tags, selectedTag);
+        if (_isConnectionStale(generation)) {
+          _resetStaleConnectionFeatures();
+          return unit;
+        }
+        final bypass = await configOptionRepository.readDestinationBypass(
+          DestinationBypass.fromSubscriptionMetadata(splitTunnel),
+        );
+        final prepared = bypass.prepareConfig(
+          selected.config,
+          androidApps: Platform.isAndroid
+              ? ProfileParser.androidAppRouting(splitTunnel, profile.profileOverride)
+              : null,
+        );
+        // Android copies this file to encrypted recovery storage during native start.
+        final actionConfigFile = await decFile.writeAsString(prepared, flush: true);
+        if (_isConnectionStale(generation)) {
+          _resetStaleConnectionFeatures();
+          return unit;
+        }
+        if (desktopStartupRoute != null && !ref.read(Preferences.desktopAutoConnect)) {
+          throw const ConnectionFailure.invalidConfig('Desktop startup connection was cancelled.');
+        }
+        if (onPreparedDesktopRoute != null && selectedTag != null) {
+          final route = _desktopRouteFor(profile, tags, rawConfig, selectedTag);
+          if (route != null) onPreparedDesktopRoute(route);
+        }
+        var needsWindowsProtection = false;
+        if (Platform.isWindows) {
+          final prepared = jsonDecode(await actionConfigFile.readAsString()) as Map<String, dynamic>;
+          final inbounds = prepared['inbounds'];
+          needsWindowsProtection =
+              _configOptionsSnapshot?.enableTun == true ||
+              inbounds is List && inbounds.any((inbound) => inbound is Map && inbound['type'] == 'tun');
+          if (needsWindowsProtection) {
+            windowsVpnProtection.prepare();
+            await strictVpnEgressGate.retireWindowsConnectionPools();
+            if (_isConnectionStale(generation)) return unit;
+          }
+        }
+        for (var retry = false; ; retry = true) {
+          singbox.beginManualBackgroundLifecycle();
+          _resetTurncoatFeatures();
+          _armTurncoatFeatures(selected.usesTurncoat, selectedTag: selected.tag);
+          _activeStartupEndpoint = selected.startupEndpoint;
+          _setStartupRouteReady(false);
+          var routeVerificationFailed = false;
+          final startupRoute = selected.tag ?? 'prepared route';
+          try {
+            final displayName = notificationDisplayNameForSelectedOutbound(profile, selected.tag);
+            final start = retry
+                ? singbox.start(
+                    actionConfigFile.path,
+                    displayName,
+                    disableMemoryLimit,
+                    isCurrent: () => !_isConnectionStale(generation),
+                  )
+                : action(actionConfigFile.path, displayName);
+            final result = await start.run();
+            if (_isConnectionStale(generation)) {
+              await _stopStaleConnectionOperation(generation);
+              return unit;
+            }
+            final value = result.match((failure) => throw failure, (success) => success);
+            if (_isConnectionStale(generation)) {
+              await _stopStaleConnectionOperation(generation);
+              return unit;
+            }
+            if (singbox.nativeRestartCompleted) {
+              _setStartupRouteReady(true);
+              return value;
+            }
+            if (selected.tag != null) {
+              if (!await _waitForCoreStarted()) {
+                loggy.warning(
+                  'core did not report started before route selection '
+                  '[${selected.tag}], core state is ${singbox.currentState}',
+                );
+                throw const ConnectionFailure.unexpected("core did not report started after launch");
+              }
+              if (_isConnectionStale(generation)) {
+                await _stopStaleConnectionOperation(generation);
+                return unit;
+              }
+              await _selectPreparedOutbound(selected.tag!);
+
+              // Android owns the authoritative startup request. Its probe is
+              // bound to the active VPN Network/TUN, so a direct core urltest or
+              // TURNcoat carrier signal cannot admit the route first.
+              // macOS proves ordinary routes through the real TUN after this
+              // selection. TURNcoat still needs the interactive startup probe.
+              if (!Platform.isAndroid && (!Platform.isMacOS || selected.usesTurncoat)) {
+                final verification = startupRouteVerificationFor(
+                  startupEndpoint: selected.startupEndpoint,
+                  requireHttpsProof: Platform.isIOS || Platform.isWindows || Platform.isMacOS,
+                );
+                Future<bool> verifyRoute(Duration timeout) => switch (verification) {
+                  StartupRouteVerification.endpointFallback => _verifyStartupRouteWithEndpointFallback(
+                    selected.tag!,
+                    selected.startupEndpoint!,
+                    generation,
+                    timeout: timeout,
+                  ),
+                  StartupRouteVerification.urlTest => _verifyStartupRoute(selected.tag!, generation, timeout: timeout),
+                };
+                DateTime? captchaSeenAt = selected.usesTurncoat ? ref.read(captchaNotifierProvider)?.createdAt : null;
+                Completer<void>? captchaFinished = captchaSeenAt == null ? null : Completer<void>();
+                final captchaSubscription = selected.usesTurncoat
+                    ? ref.listen(captchaNotifierProvider, (previous, next) {
+                        if (next != null) {
+                          // A replaced challenge must release its existing waiter.
+                          if (captchaFinished != null && !captchaFinished!.isCompleted) {
+                            captchaFinished!.complete();
+                          }
+                          captchaSeenAt = next.createdAt;
+                          captchaFinished = Completer<void>();
+                        } else if (captchaFinished != null && !captchaFinished!.isCompleted) {
+                          captchaFinished!.complete();
+                        }
+                      })
+                    : null;
+                try {
+                  final routeVerified = selected.usesTurncoat
+                      ? await verifyStartupRouteWithCaptcha(
+                          verifyRoute: verifyRoute,
+                          routeTimeout: Platform.isIOS ? _iosTurncoatStartupRouteTestTimeout : _startupRouteTestTimeout,
+                          latestChallenge: () => captchaSeenAt == null || captchaFinished == null
+                              ? null
+                              : (createdAt: captchaSeenAt!, resolution: captchaFinished!.future),
+                          isCancelled: () => _isConnectionStale(generation),
+                          hasFreshRouteProgress: Platform.isIOS
+                              ? () {
+                                  final progress = ref.read(turncoatLivenessNotifierProvider);
+                                  return progress.inUse && progress.live && progress.routeActive;
+                                }
+                              : null,
+                        )
+                      : await verifyRoute(_startupRouteTestTimeout);
+                  if (_isConnectionStale(generation)) {
+                    await _stopStaleConnectionOperation(generation);
+                    return unit;
+                  }
+                  if (!routeVerified) {
+                    routeVerificationFailed = true;
+                    throw const ConnectionFailure.unexpected("selected route failed startup connectivity check");
+                  }
+                } finally {
+                  captchaSubscription?.close();
+                }
+              }
             }
             if (_isConnectionStale(generation)) {
               await _stopStaleConnectionOperation(generation);
               return unit;
             }
-            await _selectPreparedOutbound(selected.tag!);
 
-            // Android owns the authoritative startup request. Its probe is
-            // bound to the active VPN Network/TUN, so a direct core urltest or
-            // TURNcoat carrier signal cannot admit the route first.
-            if (!Platform.isAndroid) {
-              final verification = startupRouteVerificationFor(
-                startupEndpoint: selected.startupEndpoint,
-                requireHttpsProof: Platform.isIOS,
-              );
-              Future<bool> verifyRoute(Duration timeout) => switch (verification) {
-                StartupRouteVerification.endpointFallback => _verifyStartupRouteWithEndpointFallback(
-                  selected.tag!,
-                  selected.startupEndpoint!,
-                  generation,
-                  timeout: timeout,
-                ),
-                StartupRouteVerification.urlTest => _verifyStartupRoute(selected.tag!, generation, timeout: timeout),
-              };
-              DateTime? captchaSeenAt = selected.usesTurncoat ? ref.read(captchaNotifierProvider)?.createdAt : null;
-              Completer<void>? captchaFinished = captchaSeenAt == null ? null : Completer<void>();
-              final captchaSubscription = selected.usesTurncoat
-                  ? ref.listen(captchaNotifierProvider, (previous, next) {
-                      if (next != null) {
-                        // A replaced challenge must release its existing waiter.
-                        if (captchaFinished != null && !captchaFinished!.isCompleted) {
-                          captchaFinished!.complete();
-                        }
-                        captchaSeenAt = next.createdAt;
-                        captchaFinished = Completer<void>();
-                      } else if (captchaFinished != null && !captchaFinished!.isCompleted) {
-                        captchaFinished!.complete();
-                      }
-                    })
-                  : null;
-              try {
-                final routeVerified = selected.usesTurncoat
-                    ? await verifyStartupRouteWithCaptcha(
-                        verifyRoute: verifyRoute,
-                        routeTimeout: Platform.isIOS ? _iosTurncoatStartupRouteTestTimeout : _startupRouteTestTimeout,
-                        latestChallenge: () => captchaSeenAt == null || captchaFinished == null
-                            ? null
-                            : (createdAt: captchaSeenAt!, resolution: captchaFinished!.future),
-                        isCancelled: () => _isConnectionStale(generation),
-                        hasFreshRouteProgress: Platform.isIOS
-                            ? () {
-                                final progress = ref.read(turncoatLivenessNotifierProvider);
-                                return progress.inUse && progress.live && progress.routeActive;
-                              }
-                            : null,
-                      )
-                    : await verifyRoute(_startupRouteTestTimeout);
-                if (_isConnectionStale(generation)) {
-                  await _stopStaleConnectionOperation(generation);
-                  return unit;
-                }
-                if (!routeVerified) {
-                  throw const ConnectionFailure.unexpected("selected route failed startup connectivity check");
-                }
-              } finally {
-                captchaSubscription?.close();
+            // On Android this call performs the authoritative HTTP request over
+            // the current VPN Network/TUN and returns only after native startup
+            // cleanup if the proof fails. Connected is published afterward.
+            final platformAccepted = await singbox.notifyBackgroundStarted();
+            if (needsWindowsProtection && (!platformAccepted || !windowsVpnProtection.isArmed)) {
+              throw const ConnectionFailure.unexpected('Windows VPN protection is unavailable');
+            }
+            if (!platformAccepted) {
+              if (Platform.isMacOS) {
+                throw const ConnectionFailure.unexpected('selected route failed startup connectivity check');
               }
+              throw const ConnectionFailure.unexpected("Android VPN data plane did not become ready");
+            }
+            if (PlatformUtils.isDesktop && selectedTag != null && !_isConnectionStale(generation)) {
+              await _rememberVerifiedDesktopRoute(profile, tags, rawConfig, selectedTag);
+            }
+            if (_isConnectionStale(generation)) {
+              await _stopStaleConnectionOperation(generation);
+              return unit;
+            }
+            _setStartupRouteReady(true);
+            return value;
+          } catch (error, stackTrace) {
+            if (_isConnectionStale(generation)) {
+              await _stopStaleConnectionOperation(generation);
+              return unit;
+            }
+            if (error is ConnectionFailure && error.isCancellation) {
+              Error.throwWithStackTrace(error, stackTrace);
+            }
+            if (await _wasExplicitlyStoppedByAndroid(androidVpnStartEpoch)) {
+              _resetSupersededConnectionFeatures();
+              return unit;
+            }
+            final cleanupFailure = await _stopFailedStartupRoute(startupRoute);
+            // A Stop pressed while failed-start cleanup was joining Android's
+            // authoritative transaction owns the user-visible outcome. The old
+            // start generation must finish quietly; the serialized disconnect
+            // waits for it and performs the final exact cleanup itself.
+            if (_isConnectionStale(generation)) {
+              _resetStaleConnectionFeatures();
+              return unit;
+            }
+            if (await _wasExplicitlyStoppedByAndroid(androidVpnStartEpoch)) {
+              _resetSupersededConnectionFeatures();
+              return unit;
+            }
+            if (error is UnexpectedConnectionFailure && error.error is MacosVpnComponentUnavailable) {
+              Error.throwWithStackTrace(error, stackTrace);
+            }
+            if (cleanupFailure != null) throw cleanupFailure;
+            if (!retryWindowsRoute ||
+                !Platform.isWindows ||
+                retry ||
+                !routeVerificationFailed ||
+                (needsWindowsProtection && (!windowsVpnProtection.refresh() || !windowsVpnProtection.isArmed))) {
+              Error.throwWithStackTrace(error, stackTrace);
+            }
+            loggy.info('retrying the prepared Windows route after failed connectivity verification');
+            await Future<void>.delayed(const Duration(seconds: 2));
+            if (_isConnectionStale(generation)) return unit;
+            if (desktopStartupRoute != null && !ref.read(Preferences.desktopAutoConnect)) {
+              throw const ConnectionFailure.invalidConfig('Desktop startup connection was cancelled.');
             }
           }
-          if (_isConnectionStale(generation)) {
-            await _stopStaleConnectionOperation(generation);
-            return unit;
-          }
-
-          // On Android this call performs the authoritative HTTP request over
-          // the current VPN Network/TUN and returns only after native startup
-          // cleanup if the proof fails. Connected is published afterward.
-          final platformAccepted = await singbox.notifyBackgroundStarted();
-          if (!platformAccepted) {
-            throw const ConnectionFailure.unexpected("Android VPN data plane did not become ready");
-          }
-          _setStartupRouteReady(true);
-          return value;
-        } catch (error, stackTrace) {
-          if (_isConnectionStale(generation)) {
-            await _stopStaleConnectionOperation(generation);
-            return unit;
-          }
-          if (await _wasExplicitlyStoppedByAndroid(androidVpnStartEpoch)) {
-            _resetSupersededConnectionFeatures();
-            return unit;
-          }
-          final cleanupFailure = await _stopFailedStartupRoute(startupRoute);
-          // A Stop pressed while failed-start cleanup was joining Android's
-          // authoritative transaction owns the user-visible outcome. The old
-          // start generation must finish quietly; the serialized disconnect
-          // waits for it and performs the final exact cleanup itself.
-          if (_isConnectionStale(generation)) {
-            _resetStaleConnectionFeatures();
-            return unit;
-          }
-          if (await _wasExplicitlyStoppedByAndroid(androidVpnStartEpoch)) {
-            _resetSupersededConnectionFeatures();
-            return unit;
-          }
-          if (cleanupFailure != null) throw cleanupFailure;
-          Error.throwWithStackTrace(error, stackTrace);
         }
       } finally {
         if (await decFile.exists()) await decFile.delete();
@@ -777,6 +1019,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
 
   Future<Either<ConnectionFailure, Unit>> _stopConnectionNow() {
     _resetTurncoatFeatures();
+    _activePlan = null;
     _activeStartupEndpoint = null;
     // A rejected Android Connect may have sealed Dart/native probe admission
     // before a service or core ever reached Starting. A redundant core-state
@@ -785,8 +1028,13 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     // epoch and event-driven release can reopen optional disconnected probes.
     // iOS may still be awaiting system VPN consent with no native tunnel yet.
     // Stop must reach the permission gate even if a stopped status was replayed.
+    // On Windows a cached stopped status cannot authorize a new start or WFP
+    // release. Ask the in-process owner to join and confirm native cleanup.
     return singbox
-        .stop(forcePlatformCleanup: PlatformUtils.isAndroid || PlatformUtils.isIOS)
+        .stop(
+          forcePlatformCleanup:
+              PlatformUtils.isAndroid || PlatformUtils.isIOS || Platform.isMacOS || Platform.isWindows,
+        )
         .mapLeft(UnexpectedConnectionFailure.new)
         .run();
   }
@@ -824,51 +1072,128 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     result.match((err) => loggy.warning('error stopping stale connection operation', err), (_) {});
   }
 
-  Future<File> _prepareNativeStartConfig(File preparedConfig) async {
-    await _stripNativeStartMetadata(preparedConfig);
-    // Android copies this short-lived file into a Keystore-encrypted native
-    // recovery store inside the synchronous start method-channel call. Flutter
-    // retains no persistent plaintext notification/tile/boot config.
-    return preparedConfig;
+  Future<void> _rememberVerifiedDesktopRoute(
+    ProfileEntity profile,
+    List<String> tags,
+    String rawConfig,
+    String selectedTag,
+  ) async {
+    try {
+      final route = _desktopRouteFor(profile, tags, rawConfig, selectedTag);
+      final prefs = ref.read(sharedPreferencesProvider).requireValue;
+      if (route == null) {
+        await prefs.remove(lastDesktopRoutePreference);
+      } else {
+        await prefs.setStringList(lastDesktopRoutePreference, route.toPreference());
+      }
+    } catch (_) {
+      loggy.warning('could not save the last verified desktop route');
+    }
   }
 
-  Future<void> _stripNativeStartMetadata(File preparedConfig) async {
-    final raw = await preparedConfig.readAsString();
-    final stripped = ProfileParser.stripMartenSubscriptionMetadata(raw);
-    if (stripped == raw) return;
-    loggy.info('prepared native start config by stripping Marten-only metadata');
-    await preparedConfig.writeAsString(stripped, flush: true);
+  DesktopStartupRoute? _desktopRouteFor(
+    ProfileEntity profile,
+    List<String> tags,
+    String rawConfig,
+    String selectedTag,
+  ) {
+    final routes = selectionOutboundsFromConfig(rawConfig, tags);
+    final selected = routes.where((route) => route.tag == selectedTag).firstOrNull;
+    if (selected == null) return null;
+    final fingerprint = DesktopStartupRoute.fingerprintFor(
+      selected,
+      routes,
+      routeSelectionOrigin(profile),
+      stableCatalog: Platform.isWindows,
+    );
+    if (fingerprint == null) return null;
+    return DesktopStartupRoute(profile.id, fingerprint, stableCatalog: Platform.isWindows);
   }
 
-  String? _selectedOutboundTag(ProfileEntity profile, List<String> tags) {
+  String? _selectedOutboundTag(
+    ProfileEntity profile,
+    List<String> tags,
+    String rawConfig, {
+    bool preserveVerifiedWindowsRoute = false,
+  }) {
     if (tags.isEmpty) return null;
+    final items = selectionOutboundsFromConfig(rawConfig, tags);
+    final origin = routeSelectionOrigin(profile);
+    if (preserveVerifiedWindowsRoute && Platform.isWindows) {
+      final saved = DesktopStartupRoute.fromPreference(
+        ref.read(sharedPreferencesProvider).requireValue.getStringList(lastDesktopRoutePreference),
+      );
+      final verifiedTag = saved?.select(profile.id, items, origin);
+      if (verifiedTag != null) return verifiedTag;
+    }
     return resolveSelectedOutboundTag(
       tags,
-      pending: ref.read(pendingProxySelectionProvider),
-      remembered: ref.read(selectedProxyByProfileProvider.notifier).rememberedTagFor(profile.id, tags),
+      pending: ref
+          .read(pendingProxySelectionProvider.notifier)
+          .selectedForOutbounds(profile.id, items, origin: origin, revision: profile.revision),
+      remembered: ref
+          .read(selectedProxyByProfileProvider.notifier)
+          .rememberedForOutbounds(profile.id, items, origin: origin),
     );
   }
 
-  Future<({String? tag, bool usesTurncoat, StartupEndpointProbe? startupEndpoint})> _prepareSelectedOutboundAttempt(
+  Future<({String config, String? tag, bool usesTurncoat, StartupEndpointProbe? startupEndpoint})>
+  _prepareSelectedOutboundAttempt(
     ProfileEntity profile,
-    File decFile,
     String rawWithMetadata,
     String coreRaw,
     List<String> tags,
     String? selectedTag,
   ) async {
     if (selectedTag == null) {
-      await decFile.writeAsString(coreRaw);
-      return (tag: null, usesTurncoat: false, startupEndpoint: null);
+      return (config: coreRaw, tag: null, usesTurncoat: false, startupEndpoint: null);
     }
 
-    final prepared = prepareConfigForSelectedOutbound(coreRaw, selectedTag);
-    await decFile.writeAsString(prepared);
+    final plan = await _resolveSelectedPlan(profile, coreRaw, rawWithMetadata, selectedTag);
+    final prepared = plan.preparedConfig;
     final usesTurncoat = selectedOutboundUsesTurncoat(prepared, selectedTag);
     final startupEndpoint = selectedStartupEndpointProbe(rawWithMetadata, selectedTag);
-    await ref.read(selectedProxyByProfileProvider.notifier).select(profile.id, selectedTag, availableTags: tags);
-    ref.read(pendingProxySelectionProvider.notifier).selected = selectedTag;
-    return (tag: selectedTag, usesTurncoat: usesTurncoat, startupEndpoint: startupEndpoint);
+    final items = selectionOutboundsFromConfig(rawWithMetadata, tags);
+    await ref
+        .read(selectedProxyByProfileProvider.notifier)
+        .selectForOutbounds(profile.id, selectedTag, items, origin: routeSelectionOrigin(profile));
+    ref
+        .read(pendingProxySelectionProvider.notifier)
+        .selectForOutbounds(
+          profile.id,
+          selectedTag,
+          items,
+          origin: routeSelectionOrigin(profile),
+          revision: profile.revision,
+        );
+    _activePlan = plan;
+    return (config: prepared, tag: selectedTag, usesTurncoat: usesTurncoat, startupEndpoint: startupEndpoint);
+  }
+
+  Future<SelectedConnectionPlan> _resolveSelectedPlan(
+    ProfileEntity profile,
+    String coreRaw,
+    String metadata,
+    String tag,
+  ) async {
+    final generation = _connectionGeneration;
+    try {
+      final plan = await SelectedConnectionPlan.resolveCanonical(
+        profileId: profile.id,
+        generation: generation,
+        coreConfig: coreRaw,
+        metadataContent: metadata,
+        selectedTag: tag,
+        origin: connectionPlanOrigin(profile),
+        continuityPreference: await ContinuityPreferenceStore(profilePathResolver).read(),
+      );
+      await _protectedIntent.validateAndAccept(plan, isCurrent: () => !_isConnectionStale(generation));
+      return plan;
+    } on ContinuityUnavailableException {
+      throw const ConnectionFailure.invalidConfig(protectedRouteUnavailableFailureMessage);
+    } catch (_) {
+      throw const ConnectionFailure.invalidConfig(protectedRouteUnavailableFailureMessage);
+    }
   }
 
   void _armTurncoatFeatures(bool enabled, {required String? selectedTag}) {
@@ -983,6 +1308,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     int generation, {
     Duration timeout = _startupEndpointProbeTimeout,
   }) async {
+    if (Platform.isWindows) return null;
     Socket? socket;
     final stopwatch = Stopwatch()..start();
     try {
@@ -1093,6 +1419,7 @@ const _urlTestResultPollInterval = Duration(milliseconds: 200);
 const _urlTestFreshnessGrace = Duration(seconds: 2);
 const _startupEndpointProbeTimeout = Duration(seconds: 6);
 const _routeWatchdogUrlTestTimeout = Duration(seconds: 8);
+const _windowsRouteWatchdogRpcTimeout = Duration(seconds: 9);
 const _routeWatchdogDelaySnapshotTimeout = Duration(seconds: 2);
 const _startupRouteTimeoutDelay = 65535;
 

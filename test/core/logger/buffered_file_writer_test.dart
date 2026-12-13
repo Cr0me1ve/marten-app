@@ -8,18 +8,29 @@ import 'package:marten/core/logger/custom_logger.dart';
 
 void main() {
   late Directory directory;
+  final writers = <BufferedFileWriter>[];
+
+  BufferedFileWriter writerFor(File file, {Duration flushInterval = const Duration(hours: 1)}) {
+    final writer = BufferedFileWriter(file, flushInterval: flushInterval);
+    writers.add(writer);
+    return writer;
+  }
 
   setUp(() async {
+    writers.clear();
     directory = await Directory.systemTemp.createTemp('marten-buffered-log-test-');
   });
 
   tearDown(() async {
+    for (final writer in writers) {
+      await writer.close();
+    }
     if (await directory.exists()) await directory.delete(recursive: true);
   });
 
   test('batches writes and flushes them on close', () async {
     final file = File('${directory.path}/core.log');
-    final writer = BufferedFileWriter(file, flushInterval: const Duration(hours: 1));
+    final writer = writerFor(file);
 
     writer.add('first\n');
     writer.add('second\n');
@@ -37,19 +48,30 @@ void main() {
   test('FileLogPrinter redacts before asynchronous persistence', () async {
     final file = File('${directory.path}/app.log');
     final printer = FileLogPrinter(file.path);
+    addTearDown(printer.dispose);
 
-    printer.onLog(LogRecord(LogLevel.info, 'download https://edge.example/sub/private-token?secret=yes', 'test'));
+    const sensitive = 'https://edge.example/sub/private-token?secret=yes person@example.com 192.0.2.10';
+    printer.onLog(
+      LogRecord(
+        LogLevel.info,
+        'download $sensitive',
+        'test',
+        StateError('transport failed for $sensitive'),
+        StackTrace.fromString('at $sensitive'),
+      ),
+    );
     await printer.dispose();
 
     final content = await file.readAsString();
     expect(content, contains('https://[redacted-host]/[redacted]'));
-    expect(content, isNot(contains('edge.example')));
-    expect(content, isNot(contains('private-token')));
+    for (final privateValue in ['edge.example', 'private-token', 'person@example.com', '192.0.2.10']) {
+      expect(content, isNot(contains(privateValue)), reason: privateValue);
+    }
   });
 
   test('redacts a hostname reconstructed across buffered chunks', () async {
     final file = File('${directory.path}/core.log');
-    final writer = BufferedFileWriter(file, flushInterval: const Duration(hours: 1));
+    final writer = writerFor(file);
 
     writer.add('route=edge');
     writer.add('.example:443\n');
@@ -69,7 +91,7 @@ void main() {
     ).join('\n');
     await file.writeAsString('$staleLog\n');
 
-    final writer = BufferedFileWriter(file, flushInterval: const Duration(hours: 1));
+    final writer = writerFor(file);
     expect(file.existsSync(), isTrue, reason: 'construction preserves immediate log-file availability');
 
     writer.add('fresh-after-initial-prune\n', timestamp: DateTime.now());
@@ -82,7 +104,7 @@ void main() {
 
   test('flushes pending data before a synchronized operation and serializes later appends', () async {
     final file = File('${directory.path}/synchronized.log');
-    final writer = BufferedFileWriter(file, flushInterval: const Duration(hours: 1));
+    final writer = writerFor(file);
     final operationStarted = Completer<void>();
     final releaseOperation = Completer<void>();
 
@@ -94,9 +116,12 @@ void main() {
       await file.writeAsString('snapshot\n', mode: FileMode.append, flush: true);
     });
 
-    await operationStarted.future;
-    writer.add('after\n');
-    releaseOperation.complete();
+    try {
+      await operationStarted.future.timeout(const Duration(seconds: 2));
+      writer.add('after\n');
+    } finally {
+      if (!releaseOperation.isCompleted) releaseOperation.complete();
+    }
     await operation;
     await writer.flush();
 
@@ -106,7 +131,7 @@ void main() {
 
   test('keeps the writer queue usable after a synchronized operation fails', () async {
     final file = File('${directory.path}/synchronized-error.log');
-    final writer = BufferedFileWriter(file, flushInterval: const Duration(hours: 1));
+    final writer = writerFor(file);
 
     writer.add('before\n');
     await expectLater(

@@ -27,7 +27,7 @@ class RouteHealthMonitorTest {
             },
             check = { reason -> checkEntered.complete(reason) },
         )
-        val job = launch { monitor.run() }
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { monitor.run() }
 
         withTimeout(2_000L) { initialScheduleRead.await() }
         remainingDelayMs = 25L
@@ -72,11 +72,13 @@ class RouteHealthMonitorTest {
                 }
             },
         )
-        val job = launch { monitor.run() }
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { monitor.run() }
 
         monitor.request("network generation changed")
         withTimeout(2_000L) { firstCheckEntered.await() }
         monitor.request("forced proof requested while check is running")
+        assertEquals("an in-flight proof retains exclusive ownership", 1, callCount)
+        assertEquals(1, activeChecks)
         releaseFirstCheck.complete(Unit)
         withTimeout(2_000L) { secondCheckEntered.await() }
 
@@ -91,15 +93,15 @@ class RouteHealthMonitorTest {
 
     @Test
     fun `multiple wakes before the loop starts coalesce into one check`() = runBlocking {
-        val checkEntered = CompletableDeferred<Unit>()
+        val checkEntered = CompletableDeferred<String>()
         var callCount = 0
         var nowMs = 0L
         val monitor = RouteHealthMonitor(
             nowMs = { nowMs },
             nextDelayMs = { 60_000L },
-            check = {
+            check = { reason ->
                 callCount++
-                checkEntered.complete(Unit)
+                checkEntered.complete(reason)
             },
         )
         val job = launch(start = CoroutineStart.LAZY) { monitor.run() }
@@ -109,7 +111,7 @@ class RouteHealthMonitorTest {
         monitor.request("network callback", delayMs = 100L)
         nowMs = 100L
         job.start()
-        withTimeout(2_000L) { checkEntered.await() }
+        assertEquals("screen turned off", withTimeout(2_000L) { checkEntered.await() })
 
         assertEquals("the earliest pending wake is serviced once", 1, callCount)
         job.cancelAndJoin()
@@ -142,5 +144,47 @@ class RouteHealthMonitorTest {
         assertTrue(checkCancelled.isCompleted)
         assertFalse(job.isActive)
         assertEquals(1, callCount)
+    }
+
+    @Test
+    fun `earliest pending deadline wins regardless of request order`() = runBlocking {
+        for (earliestFirst in listOf(true, false)) {
+            var clock = 0L
+            val observed = CompletableDeferred<String>()
+            val monitor = RouteHealthMonitor(
+                nowMs = { clock },
+                nextDelayMs = { 60_000L },
+                check = { observed.complete(it) },
+            )
+            val requests = listOf("early" to 10L, "late" to 100L)
+            for ((reason, delay) in if (earliestFirst) requests else requests.reversed()) {
+                monitor.request(reason, delayMs = delay)
+            }
+            clock = 10L
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { monitor.run() }
+            try {
+                assertEquals("early", withTimeout(2_000L) { observed.await() })
+            } finally {
+                job.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling idle monitor performs no proof and leaves no scheduled work`() = runBlocking {
+        var checks = 0
+        val waiting = CompletableDeferred<Unit>()
+        val monitor = RouteHealthMonitor(
+            nowMs = { 0L },
+            nextDelayMs = { waiting.complete(Unit); 60_000L },
+            check = { checks++ },
+        )
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { monitor.run() }
+        withTimeout(2_000L) { waiting.await() }
+        job.cancelAndJoin()
+        monitor.request("late network callback")
+        monitor.rearm()
+        assertEquals(0, checks)
+        assertTrue(job.isCancelled)
     }
 }

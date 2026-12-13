@@ -480,9 +480,12 @@ class LogPathResolver {
   }
 }
 
-// A day's highly compressible stacks can expand far beyond 64 MiB. Stream
-// individual lines through the same fail-closed sanitizer: neither the expanded
-// history nor its redacted copy is retained in memory. Runs in the export isolate.
+const _profileHistoryEnd = '\u0000Marten history end\u0000';
+const _profileHistoryLineLimit = 64 * 1024;
+final _profileHistoryEndMember = gzip.encode(utf8.encode(_profileHistoryEnd));
+
+// A day's compressed stacks can expand far beyond 64 MiB. The decoded data and
+// its redacted copy flow through bounded batches in the export isolate.
 List<int> redactCompressedProfileHistory(List<int> bytes) {
   // Dart's chunked zlib decoder can accept an unfinished short gzip header as
   // empty input. Require at least a complete header/trailer before decoding.
@@ -495,10 +498,15 @@ List<int> redactCompressedProfileHistory(List<int> bytes) {
   final text = utf8.decoder.startChunkedConversion(lines);
   final decoded = _ProfileHistoryDecodedSink(text);
   final input = gzip.decoder.startChunkedConversion(decoded);
-  for (var i = 0; i < bytes.length; i += 8192) {
-    input.add(bytes.sublist(i, (i + 8192).clamp(0, bytes.length)));
-  }
-  input.close();
+  // The compressed snapshot is already bounded. Feeding it in one slice avoids
+  // Dart's gzip filter dropping the next member when a slice starts in a trailer.
+  // The final member verifies that the decoder reached the end of the snapshot.
+  final snapshot =
+      (BytesBuilder(copy: false)
+            ..add(bytes)
+            ..add(_profileHistoryEndMember))
+          .takeBytes();
+  input.addSlice(snapshot, 0, snapshot.length, true);
   return output.bytes.takeBytes();
 }
 
@@ -529,7 +537,9 @@ class _ProfileHistoryDecodedSink implements Sink<List<int>> {
   @override
   void add(List<int> data) {
     decodedBytes += data.length;
-    if (decodedBytes > 512 * 1024 * 1024) throw const _ProfileHistoryLimit('decoded_size_limit');
+    if (decodedBytes > 512 * 1024 * 1024 + _profileHistoryEnd.length) {
+      throw const _ProfileHistoryLimit('decoded_size_limit');
+    }
     output.add(data);
   }
 
@@ -555,7 +565,8 @@ class _ProfileHistoryLineSink implements Sink<String> {
     while (start < data.length) {
       final newline = data.indexOf('\n', start);
       final end = newline < 0 ? data.length : newline;
-      if (pending.length + end - start > 64 * 1024) throw const _ProfileHistoryLimit('line_size_limit');
+      final limit = _profileHistoryLineLimit + (newline < 0 ? _profileHistoryEnd.length : 0);
+      if (pending.length + end - start > limit) throw const _ProfileHistoryLimit('line_size_limit');
       pending.write(data.substring(start, end));
       if (newline < 0) break;
       batch.writeln(pending);
@@ -568,7 +579,9 @@ class _ProfileHistoryLineSink implements Sink<String> {
 
   @override
   void close() {
-    if (pending.isNotEmpty) batch.write(pending);
+    final tail = pending.toString();
+    if (!tail.endsWith(_profileHistoryEnd)) throw const FormatException('incomplete profile history');
+    batch.write(tail.substring(0, tail.length - _profileHistoryEnd.length));
     flush();
     output.close();
   }

@@ -50,6 +50,21 @@ void main() {
       expect(trimmed, endsWith('\n'));
     });
 
+    test('retention cutoffs include exact hour and day boundaries', () {
+      final now = DateTime(2026, 6, 3, 15);
+      final entries = <({String line, bool retained})>[
+        (line: '2026-06-03T14:00:00.000 - [INFO] at-hour-cutoff', retained: true),
+        (line: '2026-06-03T13:59:59.999 - [INFO] beyond-hour-cutoff', retained: false),
+        (line: '2026-06-02T15:00:00.000 - [ERROR] at-day-cutoff', retained: true),
+        (line: '2026-06-02T14:59:59.999 - [ERROR] beyond-day-cutoff', retained: false),
+      ];
+
+      for (final entry in entries) {
+        final trimmed = LogFileRetention.trimToRetention('${entry.line}\n', now: now);
+        expect(trimmed.contains(entry.line), entry.retained, reason: entry.line);
+      }
+    });
+
     test('keeps the 20 entries immediately before an error for a day', () {
       final now = DateTime(2026, 6, 3, 15);
       final content = [

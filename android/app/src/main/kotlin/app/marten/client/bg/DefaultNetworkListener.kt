@@ -155,7 +155,7 @@ object DefaultNetworkListener {
 
                     is NetworkMessage.Lost ->
                         if (listeners.isNotEmpty() && network == message.network) {
-                            val fallbackNetwork = findUsableNetwork()
+                            val fallbackNetwork = findUsableNetwork(message.network)
                             if (fallbackNetwork != null) {
                                 lostToken++
                                 network = fallbackNetwork
@@ -173,7 +173,7 @@ object DefaultNetworkListener {
 
                     is NetworkMessage.ConfirmLost ->
                         if (listeners.isNotEmpty() && lostToken == message.token && network == message.network) {
-                            val fallbackNetwork = findUsableNetwork()
+                            val fallbackNetwork = findUsableNetwork(message.network)
                             network = fallbackNetwork
                             if (fallbackNetwork != null) {
                                 pendingRequests.forEach { it.response.complete(fallbackNetwork) }

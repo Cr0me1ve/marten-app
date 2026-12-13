@@ -23,11 +23,13 @@ private class RecordingService(private val initialStatus: Status) : IService.Stu
     var registerCalls = 0
     var unregisterCalls = 0
     var lastStatus = initialStatus
+    val callbacks = mutableListOf<IServiceCallback>()
 
     override fun getStatus(): Int = lastStatus.ordinal
 
     override fun registerCallback(callback: IServiceCallback) {
         registerCalls++
+        callbacks += callback
     }
 
     override fun unregisterCallback(callback: IServiceCallback?) {
@@ -47,7 +49,7 @@ private class TestSharedPreferences : SharedPreferences {
     override fun getLong(key: String, defValue: Long): Long = (values[key] as? Long) ?: defValue
     override fun getString(key: String, defValue: String?): String? = (values[key] as? String) ?: defValue
     override fun getStringSet(key: String, defValue: MutableSet<String>?): MutableSet<String>? =
-        (values[key] as? MutableSet<String>) ?: defValue
+        (values[key] as? Set<*>)?.filterIsInstance<String>()?.toMutableSet() ?: defValue
 
     override fun contains(key: String): Boolean = values.containsKey(key)
 
@@ -210,9 +212,10 @@ class ServiceConnectionTest {
     }
 
     @Test
-    fun `subsequent connect rebinds after disconnect`() = withFakeSettingsPrefs { context ->
+    fun `subsequent bind replaces service and an old callback cannot change successor status`() = withFakeSettingsPrefs { context ->
         val fakeService = RecordingService(Status.Started)
         val secondService = RecordingService(Status.Starting)
+        val callback = RecordingServiceCallback()
         var connected = false
         context.connectNow = { connection ->
             connected = !connected
@@ -222,13 +225,20 @@ class ServiceConnectionTest {
             )
         }
 
-        val connection = ServiceConnection(context, NoopServiceCallback())
+        val connection = ServiceConnection(context, callback)
         connection.connect()
         connection.disconnect()
         connection.connect()
 
         assertEquals(2, context.bindCalls)
         assertEquals(Status.Starting, connection.currentStatus)
+        assertEquals(listOf(Status.Started, Status.Starting), callback.statuses)
+
+        fakeService.callbacks.single().onServiceStatusChanged(Status.Stopped.ordinal)
+
+        assertEquals("retired service callbacks must not overwrite the replacement status", listOf(Status.Started, Status.Starting), callback.statuses)
+        assertEquals("the replacement binder remains the current status source", Status.Starting, connection.currentStatus)
+        connection.disconnect()
     }
 
     @Test

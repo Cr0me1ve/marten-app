@@ -59,18 +59,28 @@ void main() {
       reason: 'the retained-join fallback must request native resume admission after sealing egress',
     );
 
-    for (final call in const [
-      'registerSubscriptionPushBackgroundHandler()',
-      'unawaited(_warmUpDeferredProfileServices(container, debug));',
-    ]) {
-      final callIndex = bootstrap.indexOf(call);
-      expect(callIndex, greaterThanOrEqualTo(0), reason: 'guarded startup call $call is missing');
-      expect(
-        _isInsideAdmittedBranch(bootstrap, callIndex, 'networkServicesAdmitted'),
-        isTrue,
-        reason: '$call must be skipped while Android starts into an already user-active VPN session',
-      );
-    }
+    const pushConsentGate = 'if (networkServicesAdmitted && hasSubscriptionPushConsent(';
+    final pushGate = bootstrap.indexOf(pushConsentGate);
+    final pushHandler = bootstrap.indexOf('registerSubscriptionPushBackgroundHandler();', pushGate);
+    expect(pushGate, greaterThanOrEqualTo(0));
+    expect(
+      pushHandler,
+      greaterThan(pushGate),
+      reason: 'FCM handler registration requires both verified Android network admission and explicit push consent',
+    );
+    expect(
+      bootstrap.substring(pushGate, pushHandler),
+      contains('networkServicesAdmitted && hasSubscriptionPushConsent('),
+    );
+
+    const deferredProfileCall = 'unawaited(_warmUpDeferredProfileServices(container, debug));';
+    final deferredProfileCallIndex = bootstrap.indexOf(deferredProfileCall);
+    expect(deferredProfileCallIndex, greaterThanOrEqualTo(0));
+    expect(
+      _isInsideAdmittedBranch(bootstrap, deferredProfileCallIndex, 'networkServicesAdmitted'),
+      isTrue,
+      reason: 'profile networking must be skipped until Android has verified VPN admission',
+    );
 
     final deferredPlatformServices = _sourceSection(
       bootstrap,
@@ -182,7 +192,7 @@ void main() {
     final routeAdmittedStartup = _sourceSection(
       connectionNotifier,
       'Future<void> _startAndroidNetworkServicesAfterVerifiedRoute() async {',
-      '\n  void _abortConnectionImmediately()',
+      '\n  Future<void> _abortConnectionImmediately()',
     );
     expect(
       routeAdmittedStartup,
@@ -633,12 +643,12 @@ void main() {
     final admit = _sourceSection(
       notifier,
       'Future<void> _admitAndroidOrdinaryNetworking(int? epoch)',
-      '\n  void _abortConnectionImmediately',
+      '\n  Future<void> _abortConnectionImmediately',
     );
     final sdkServices = _sourceSection(
       notifier,
       'Future<void> _startAndroidNetworkServicesAfterVerifiedRoute()',
-      '\n  void _abortConnectionImmediately',
+      '\n  Future<void> _abortConnectionImmediately',
     );
     final disconnect = _sourceSection(
       notifier,
@@ -1184,17 +1194,52 @@ void main() {
     );
   });
 
+  test('Windows armed protection rejects direct local outbound ping fallbacks', () {
+    final localPings = File('lib/features/home/data/local_outbounds_provider.dart').readAsStringSync();
+    final tlsProbe = _sourceSection(localPings, 'Future<int> nativeTLSHandshakeProbe(', '\nfinal class _LocalPingRun');
+    final tcpProbe = _sourceSection(localPings, 'Future<int> _tcpProbe(', '\n  Future<int> _tcpProbeTurncoat');
+    final httpProbe = _sourceSection(localPings, 'Future<int> _httpTunnelPing(', '\nfinal class _LocalPingRun');
+
+    final tlsGuard = tlsProbe.indexOf('if (windowsVpnProtection.requiresProxy) return -1;');
+    expect(tlsGuard, greaterThanOrEqualTo(0));
+    final tlsMethodChannel = tlsProbe.indexOf("invokeMethod<int>('tls_ping'");
+    final tlsSocket = tlsProbe.indexOf('Socket.connect(');
+    expect(tlsMethodChannel, greaterThan(tlsGuard));
+    expect(tlsSocket, greaterThan(tlsGuard));
+
+    final tcpGuard = tcpProbe.indexOf('if (windowsVpnProtection.requiresProxy) return -1;');
+    final tcpSocket = tcpProbe.indexOf('Socket.startConnect(');
+    expect(tcpGuard, greaterThanOrEqualTo(0));
+    expect(tcpSocket, greaterThan(tcpGuard));
+
+    final httpGuard = httpProbe.indexOf('if (windowsVpnProtection.requiresProxy) return -1;');
+    final httpClient = httpProbe.indexOf('client = HttpClient()');
+    expect(httpGuard, greaterThanOrEqualTo(0));
+    expect(httpClient, greaterThan(httpGuard));
+  });
+
   test('Android crash reporting checks exact native admission before constructing Firebase', () {
     final analytics = File('lib/core/analytics/analytics_controller.dart').readAsStringSync();
+    final optionalFirebase = File('lib/core/analytics/optional_firebase.dart').readAsStringSync();
     final initialize = _sourceSection(
       analytics,
       'Future<void> _initializeReporting() async {',
       '\n  Future<void> disableAnalytics()',
     );
+    final consentGate = initialize.indexOf(
+      'if (!_canInitialize || (crashReporter.isEnabled && _earlyReportsChecked)) return;',
+    );
     final nativeGate = initialize.indexOf("invokeMethod<bool>('is_crash_reporting_admitted')");
     final nativeDecision = initialize.indexOf('!= true', nativeGate);
     final deferredReturn = initialize.indexOf('return;', nativeDecision);
-    final firebase = initialize.indexOf('Firebase.initializeApp()', deferredReturn);
+    final strictEgressGate = initialize.indexOf("strictVpnEgressGate.run('crash reporting initialization'");
+    final firebaseHelper = initialize.indexOf('initializeOptionalFirebase(_preferences)', strictEgressGate);
+    final firebaseConstruction = optionalFirebase.indexOf('Firebase.initializeApp(');
+    final helperConsentGate = optionalFirebase.indexOf(
+      'if (!hasCrashReportingConsent(preferences) && !hasSubscriptionPushConsent(preferences))',
+    );
+    expect(consentGate, greaterThanOrEqualTo(0));
+    expect(consentGate, lessThan(nativeGate));
     expect(nativeGate, greaterThanOrEqualTo(0));
     expect(
       nativeDecision,
@@ -1206,11 +1251,10 @@ void main() {
       greaterThan(nativeDecision),
       reason: 'an unadmitted Android process must return before Firebase initialization',
     );
-    expect(
-      firebase,
-      greaterThan(deferredReturn),
-      reason: 'Firebase construction remains after the verified-route gate',
-    );
+    expect(strictEgressGate, greaterThan(deferredReturn));
+    expect(firebaseHelper, greaterThan(strictEgressGate));
+    expect(helperConsentGate, greaterThanOrEqualTo(0));
+    expect(firebaseConstruction, greaterThan(helperConsentGate));
     final ensure = _sourceSection(analytics, 'Future<void> ensureInitialized({', '\n  bool get _canInitialize');
     expect(ensure, contains('if (active != null) return active;'));
     expect(ensure, contains('if (identical(_initialization, start)) _initialization = null;'));

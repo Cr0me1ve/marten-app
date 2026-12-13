@@ -1088,7 +1088,8 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   }
 
   @override
-  Future<bool> matchesActiveConfigGeneration(String path) => _matchesActiveConfigGeneration(path);
+  Future<bool> matchesActiveConfigGeneration(String path, {String? selectedTag, String? optionsJson}) =>
+      _matchesActiveConfigGeneration(path);
 
   Future<bool> _matchesActiveConfigGeneration(String path) async {
     if (!Platform.isAndroid && !Platform.isIOS) return true;
@@ -1113,6 +1114,25 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
       return null;
     }
   }
+
+  @override
+  Future<bool> prepareFlutterRestart(int token, String path, String name, bool disableMemoryLimit) async {
+    return await methodChannel
+            .invokeMethod<bool>('prepare_flutter_restart', {
+              'token': token,
+              'path': path,
+              'name': name,
+              'disableMemoryLimit': disableMemoryLimit,
+            })
+            .timeout(_platformSessionStateTimeout) ??
+        false;
+  }
+
+  @override
+  Future<bool> recoverFlutterRestart(int token) async =>
+      // Native owns the bounded online budget and passive offline wait. Stop
+      // retires that exact operation and completes this wait without a timer.
+      await methodChannel.invokeMethod<bool>('recover_flutter_restart', token) ?? false;
 
   @override
   Future<bool> validateFlutterRestart(int token) async {

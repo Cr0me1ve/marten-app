@@ -7,28 +7,47 @@ import 'package:marten/core/analytics/crash_reporting_backend.dart';
 import 'package:marten/core/model/failures.dart';
 
 void main() {
-  test('suppresses network and expected failures while retaining measured log failures', () {
-    expect(canSendCrashReport(const SocketException('network unavailable')), isFalse);
-    expect(canSendCrashReport(_ExpectedFailure()), isFalse);
-    expect(canSendCrashReport(_ExpectedMeasuredFailure()), isFalse);
-    expect(canSendCrashReport(_UnexpectedFailure(const SocketException('network unavailable'))), isFalse);
+  test('applies separate send and log-report rules to failure categories', () {
+    final cases = <({String name, Object error, bool send, bool log})>[
+      (name: 'network transport', error: const SocketException('network unavailable'), send: false, log: false),
+      (name: 'expected failure', error: _ExpectedFailure(), send: false, log: false),
+      (name: 'measured expected failure', error: _ExpectedMeasuredFailure(), send: false, log: true),
+      (
+        name: 'unexpected wrapper around a network failure',
+        error: _UnexpectedFailure(const SocketException('network unavailable')),
+        send: false,
+        log: false,
+      ),
+    ];
 
-    expect(canReportLogRecord(_ExpectedFailure()), isFalse);
-    expect(canReportLogRecord(_ExpectedMeasuredFailure()), isTrue);
+    for (final scenario in cases) {
+      expect(canSendCrashReport(scenario.error), scenario.send, reason: scenario.name);
+      expect(canReportLogRecord(scenario.error), scenario.log, reason: scenario.name);
+    }
   });
 
   test('sanitizes exception and stack trace values before crash reporting', () {
     const sensitive =
-        'https://edge.example/sub/private-token?access_token=private-access-token person@example.com 192.0.2.10';
+        'https://edge.example/sub/private-token?access_token=private-access-token '
+        'person@example.com 192.0.2.10 [2001:db8::42] '
+        '550e8400-e29b-41d4-a716-446655440000 authorization=Bearer-private-token';
     final exception = sanitizeCrashException(StateError(sensitive));
     final stackTrace = sanitizeCrashStackTrace(StackTrace.fromString('at $sensitive'));
 
     final delivered = '$exception\n$stackTrace';
     expect(exception.sourceType, 'StateError');
-    expect(delivered, isNot(contains('private-token')));
-    expect(delivered, isNot(contains('private-access-token')));
-    expect(delivered, isNot(contains('person@example.com')));
-    expect(delivered, isNot(contains('192.0.2.10')));
+    for (final privateValue in [
+      'edge.example',
+      'private-token',
+      'private-access-token',
+      'person@example.com',
+      '192.0.2.10',
+      '2001:db8::42',
+      '550e8400-e29b-41d4-a716-446655440000',
+      'Bearer-private-token',
+    ]) {
+      expect(delivered, isNot(contains(privateValue)), reason: privateValue);
+    }
     expect(delivered, contains('[redacted]'));
   });
 
@@ -106,6 +125,10 @@ void main() {
   test('delivers distinct stable virtual frames for system exits through the reporting backend', () async {
     final backend = _StackRecordingBackend();
     final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    addTearDown(() async {
+      await reporter.flush();
+      await reporter.disable();
+    });
     const error = SanitizedCrashException('AndroidProcessExit', '');
     const categories = <String>[
       'java_crash',
@@ -148,21 +171,43 @@ void main() {
     await reporter.flush();
     await reporter.disable();
 
-    expect(backend.stacks, hasLength(expectedReasons.length + 2));
+    expect(backend.reports, hasLength(expectedReasons.length + 2));
     for (var index = 0; index < expectedReasons.length; index++) {
       final parts = expectedReasons[index].split('_');
       final role = parts[3];
       final category = parts.sublist(4).join('_');
-      final stack = backend.stacks[index];
+      final report = backend.reports[index];
+      final stack = report.stackTrace;
       expect(stack, contains('AndroidExit_${role}_$category'));
       expect(stack, contains('(package:marten/exit/$role/$category.dart:1:1)'));
       expect(stack, isNot(contains(expectedReasons[index])));
+      // The safe virtual stack, rather than the separately sanitized reason,
+      // is the stable grouping identity delivered to the SDK.
+      expect(report.reason, isNotEmpty);
+      expect(report.reason.length, lessThanOrEqualTo(256));
+      expect(report.fatal, isFalse);
     }
-    expect(backend.stacks[0], backend.stacks[expectedReasons.length]);
-    expect(backend.stacks[0], isNot(backend.stacks[1]));
-    expect(backend.stacks.last, isNot(contains('private.example.com')));
-    expect(backend.stacks.last, isNot(contains('access_token')));
-    expect(backend.stacks.last, isNot(contains('secret')));
+    expect(
+      backend.reports.take(expectedReasons.length).map((report) => report.stackTrace.split('\n').first).toSet(),
+      hasLength(expectedReasons.length),
+      reason: 'each role/category pair must reach the backend as a distinct grouping frame',
+    );
+    expect(backend.reports.first.stackTrace, backend.reports[expectedReasons.length].stackTrace);
+    expect(backend.reports.first.stackTrace, isNot(backend.reports[1].stackTrace));
+    final serialized = backend.reports
+        .expand(
+          (report) => <String>[
+            report.error.toString(),
+            report.stackTrace,
+            report.reason,
+            ...report.information.map((item) => item.toString()),
+          ],
+        )
+        .join('\n');
+    expect(serialized, isNot(contains('private.example.com')));
+    expect(serialized, isNot(contains('access_token=secret')));
+    expect(serialized, contains('access_token=[redacted]'));
+    expect(serialized, isNot(contains('secret')));
   });
 
   test('removes leading analytics and Loggy frames while retaining the first real app frame', () {
@@ -208,7 +253,7 @@ void main() {
 }
 
 class _StackRecordingBackend implements CrashReportingBackend {
-  final List<String> stacks = <String>[];
+  final List<_RecordedExitReport> reports = <_RecordedExitReport>[];
 
   @override
   Future<void> setCollectionEnabled(bool enabled) async {}
@@ -221,7 +266,15 @@ class _StackRecordingBackend implements CrashReportingBackend {
     required Iterable<Object> information,
     required bool fatal,
   }) async {
-    stacks.add(stackTrace.toString());
+    reports.add(
+      _RecordedExitReport(
+        error: error,
+        stackTrace: stackTrace.toString(),
+        reason: reason,
+        information: List<Object>.of(information),
+        fatal: fatal,
+      ),
+    );
   }
 
   @override
@@ -232,6 +285,22 @@ class _StackRecordingBackend implements CrashReportingBackend {
 
   @override
   Future<void> deleteUnsentReports() async {}
+}
+
+class _RecordedExitReport {
+  const _RecordedExitReport({
+    required this.error,
+    required this.stackTrace,
+    required this.reason,
+    required this.information,
+    required this.fatal,
+  });
+
+  final Object error;
+  final String stackTrace;
+  final String reason;
+  final List<Object> information;
+  final bool fatal;
 }
 
 class _ExpectedFailure extends Error with ExpectedFailure {}

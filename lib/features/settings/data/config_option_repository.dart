@@ -5,10 +5,13 @@ import 'package:fpdart/fpdart.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/model/optional_range.dart';
 import 'package:marten/core/model/region.dart';
+import 'package:marten/core/preferences/general_preferences.dart';
 import 'package:marten/core/utils/exception_handler.dart';
 import 'package:marten/core/utils/json_converters.dart';
 import 'package:marten/core/utils/preferences_utils.dart';
 import 'package:marten/features/log/model/log_level.dart';
+import 'package:marten/features/per_app_proxy/model/windows_app_bypass.dart';
+import 'package:marten/features/routing/model/destination_bypass.dart';
 import 'package:marten/features/settings/model/config_option_failure.dart';
 import 'package:marten/singbox/model/singbox_config_enum.dart';
 import 'package:marten/singbox/model/singbox_config_option.dart';
@@ -166,6 +169,28 @@ abstract class ConfigOptions {
   );
 
   static final bypassLan = PreferencesNotifier.create<bool, bool>("bypass-lan", false);
+  static final windowsAppBypassEnabled = PreferencesNotifier.create<bool, bool>('windows-app-bypass-enabled', false);
+  static final windowsAppBypassPaths = PreferencesNotifier.create<List<String>, String>(
+    'windows-app-bypass-paths',
+    const [],
+    mapFrom: WindowsAppBypass.decode,
+    mapTo: WindowsAppBypass.encode,
+    sensitive: true,
+  );
+  static final bypassDomains = PreferencesNotifier.create<List<String>, String>(
+    'bypass-domains',
+    const [],
+    mapFrom: DestinationBypass.normalizeDomains,
+    mapTo: (value) => DestinationBypass.normalizeDomains(value).join(';'),
+    sensitive: true,
+  );
+  static final bypassIpCidrs = PreferencesNotifier.create<List<String>, String>(
+    'bypass-ip-cidrs',
+    const [],
+    mapFrom: DestinationBypass.normalizeIpCidrs,
+    mapTo: (value) => DestinationBypass.normalizeIpCidrs(value).join(';'),
+    sensitive: true,
+  );
 
   static final allowConnectionFromLan = PreferencesNotifier.create<bool, bool>("allow-connection-from-lan", false);
 
@@ -238,7 +263,12 @@ abstract class ConfigOptions {
   });
 
   /// preferences to exclude from share and export
-  static final privatePreferencesKeys = <String>{};
+  static final privatePreferencesKeys = <String>{
+    'bypass-domains',
+    'bypass-ip-cidrs',
+    'bypass-process-paths',
+    'windows-app-bypass-paths',
+  };
 
   static final Map<String, StateNotifierProvider<PreferencesNotifier, dynamic>> preferences = {
     "region": region,
@@ -264,6 +294,10 @@ abstract class ConfigOptions {
     "url-test-interval": urlTestInterval,
     "clash-api-port": clashApiPort,
     "bypass-lan": bypassLan,
+    'windows-app-bypass-enabled': windowsAppBypassEnabled,
+    'windows-app-bypass-paths': windowsAppBypassPaths,
+    'bypass-domains': bypassDomains,
+    'bypass-ip-cidrs': bypassIpCidrs,
     "allow-connection-from-lan": allowConnectionFromLan,
     // "enable-dns-routing": enableDnsRouting,
 
@@ -348,8 +382,12 @@ abstract class ConfigOptions {
       tunImplementation: ref.watch(tunImplementation),
       mtu: ref.watch(mtu),
       strictRoute: ref.watch(strictRoute),
-      includePackage: const [],
-      excludePackage: const [],
+      blockDesktopLan: PlatformUtils.isDesktop && ref.watch(Preferences.blockDesktopLan),
+      bypassDomains: DestinationBypass.normalizeDomains(ref.watch(bypassDomains)),
+      bypassIpCidrs: DestinationBypass.normalizeIpCidrs(ref.watch(bypassIpCidrs)),
+      bypassProcessPaths: PlatformUtils.isWindows && mode == ServiceMode.tun && ref.watch(windowsAppBypassEnabled)
+          ? ref.watch(windowsAppBypassPaths)
+          : const [],
       connectionTestUrl: ref.watch(connectionTestUrl),
       urlTestInterval: ref.watch(urlTestInterval),
       enableClashApi: ref.watch(enableClashApi),
@@ -358,7 +396,9 @@ abstract class ConfigOptions {
       // enableTunService: mode == false, //ServiceMode.tunService,
       setSystemProxy: mode == ServiceMode.systemProxy,
       bypassLan: ref.watch(bypassLan),
-      allowConnectionFromLan: ref.watch(allowConnectionFromLan),
+      allowConnectionFromLan:
+          ref.watch(allowConnectionFromLan) &&
+          !(PlatformUtils.isDesktop && mode == ServiceMode.tun && ref.watch(Preferences.blockDesktopLan)),
       enableFakeDns: ref.watch(enableFakeDns),
       // enableDnsRouting: ref.watch(enableDnsRouting),
       independentDnsCache: ref.watch(independentDnsCache),
@@ -388,6 +428,16 @@ class ConfigOptionRepository with ExceptionHandler, InfraLogger {
   final SharedPreferences preferences;
   final SingboxConfigOption Function() _getConfigOptions;
 
+  Future<DestinationBypass> readDestinationBypass(DestinationBypass subscription) async {
+    // A headless refresh may run in a different engine with its own preference
+    // cache. Read the current persisted user policy before sealing a snapshot.
+    await preferences.reload();
+    return DestinationBypass(
+      domains: DestinationBypass.normalizeDomains(preferences.get('bypass-domains')),
+      ipCidrs: DestinationBypass.normalizeIpCidrs(preferences.get('bypass-ip-cidrs')),
+    ).merge(subscription);
+  }
+
   Either<ConfigOptionFailure, SingboxConfigOption> fullOptions() =>
       Either.tryCatch(() => _getConfigOptions(), ConfigOptionFailure.unexpected);
 
@@ -410,8 +460,12 @@ class ConfigOptionRepository with ExceptionHandler, InfraLogger {
     }
 
     var current = base;
+    final subscriptionBypass = DestinationBypass.fromProfileOverride(profileOverride);
     var ignored = 0;
     for (final entry in override.entries) {
+      if (entry.key == 'bypass-domains' || entry.key == 'bypass-ip-cidrs' || entry.key == 'bypass-process-paths') {
+        continue;
+      }
       final currentJson = current.toJson();
       if (!currentJson.containsKey(entry.key)) {
         ignored++;
@@ -447,7 +501,11 @@ class ConfigOptionRepository with ExceptionHandler, InfraLogger {
       }
     }
     if (ignored != 0) loggy.warning('ignored invalid profile override fields count=$ignored');
-    return current;
+    final merged = DestinationBypass(
+      domains: current.bypassDomains,
+      ipCidrs: current.bypassIpCidrs,
+    ).merge(subscriptionBypass);
+    return current.copyWith(bypassDomains: merged.domains, bypassIpCidrs: merged.ipCidrs);
   }
 
   static Map<String, dynamic> _copyConfigJson(Map<String, dynamic> source) =>

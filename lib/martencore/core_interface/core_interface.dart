@@ -47,6 +47,12 @@ class CoreInterface {
   /// Monotonically identifies the Flutter-owned background lifecycle.
   int get backgroundLifecycleGeneration => 0;
 
+  bool get macosCleanupPending => false;
+
+  Stream<bool> get macosCleanupCompleted => const Stream.empty();
+
+  Future<void> dispose() async {}
+
   /// Invalidates observers from the previous manual route before the next
   /// route enables any control-plane features.
   void beginBackgroundLifecycle() {}
@@ -76,6 +82,11 @@ class CoreInterface {
   Future<bool> restart(String path, String name) async {
     return false;
   }
+
+  Future<bool> prepareFlutterRestart(int token, String path, String name, bool disableMemoryLimit) async => false;
+
+  /// Completes only after native recovery verifies the exact requested route.
+  Future<bool> recoverFlutterRestart(int token) async => false;
 
   Future<bool> stop() async {
     return false;
@@ -118,7 +129,9 @@ class CoreInterface {
     return null;
   }
 
-  Future<bool> matchesActiveConfigGeneration(String path) async => false;
+  Future<bool> matchesActiveConfigGeneration(String path, {String? selectedTag, String? optionsJson}) async => false;
+
+  Future<bool> releaseVpnProtection() async => true;
 
   Future<int?> tryBeginFlutterRestart() async {
     return 0;

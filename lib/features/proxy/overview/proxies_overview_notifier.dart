@@ -4,6 +4,8 @@ import 'package:dartx/dartx.dart';
 
 import 'package:marten/core/haptic/haptic_service.dart';
 import 'package:marten/features/connection/data/connection_data_providers.dart';
+import 'package:marten/features/connection/data/explicit_route_choice.dart';
+import 'package:marten/features/connection/data/route_selection_identity.dart';
 import 'package:marten/features/connection/model/connection_status.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
@@ -12,6 +14,7 @@ import 'package:marten/features/proxy/data/proxy_data_providers.dart';
 import 'package:marten/features/proxy/model/proxy_failure.dart';
 import 'package:marten/martencore/generated/v2/hcore/hcore.pb.dart';
 import 'package:marten/martencore/init_signal.dart';
+import 'package:marten/martencore/marten_core_service_provider.dart';
 import 'package:marten/utils/riverpod_utils.dart';
 import 'package:marten/utils/utils.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -22,6 +25,11 @@ part 'proxies_overview_notifier.g.dart';
 class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
   @override
   Stream<OutboundGroup?> build() async* {
+    _urlTestRevision++;
+    ref.onDispose(() => _urlTestRevision++);
+    ref.listen(connectionNotifierProvider, (previous, next) {
+      if (previous?.valueOrNull != next.valueOrNull) _urlTestRevision++;
+    });
     ref.disposeDelay(const Duration(seconds: 15));
     ref.watch(coreRestartSignalProvider);
     final serviceRunning = await ref.watch(serviceRunningProvider.future);
@@ -72,17 +80,40 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
     }
     if (!state.hasValue) return;
     final outbounds = state.value!;
+    final activeProfile = ref.read(activeProfileProvider).valueOrNull;
+    if (activeProfile != null && !await ref.read(explicitRouteChoiceProvider)(activeProfile.id, outboundTag)) return;
     await ref.read(hapticServiceProvider.notifier).lightImpact();
+    if ((ref.read(connectionNotifierProvider).valueOrNull ?? const Disconnected()) is! Disconnected ||
+        ref.read(activeProfileProvider).valueOrNull?.id != activeProfile?.id) {
+      return;
+    }
     await ref.read(proxyRepositoryProvider).selectProxy(groupTag, outboundTag).getOrElse((err) {
       loggy.warning("error selecting outbound", err);
       throw err;
     }).run();
-    final activeProfile = ref.read(activeProfileProvider).valueOrNull;
+    if ((ref.read(connectionNotifierProvider).valueOrNull ?? const Disconnected()) is! Disconnected ||
+        ref.read(activeProfileProvider).valueOrNull?.id != activeProfile?.id) {
+      return;
+    }
     if (activeProfile != null) {
-      final tags = outbounds.items.map((item) => item.tag).toList(growable: false);
+      final local = await ref.read(localOutboundsProvider.future);
+      if ((ref.read(connectionNotifierProvider).valueOrNull ?? const Disconnected()) is! Disconnected ||
+          ref.read(activeProfileProvider).valueOrNull?.id != activeProfile.id) {
+        return;
+      }
+      final items = local;
+      ref
+          .read(pendingProxySelectionProvider.notifier)
+          .selectForOutbounds(
+            activeProfile.id,
+            outboundTag,
+            items,
+            origin: routeSelectionOrigin(activeProfile),
+            revision: activeProfile.revision,
+          );
       await ref
           .read(selectedProxyByProfileProvider.notifier)
-          .select(activeProfile.id, outboundTag, availableTags: tags);
+          .selectForOutbounds(activeProfile.id, outboundTag, items, origin: routeSelectionOrigin(activeProfile));
     }
     final newselected = outbounds.items.where((e) => e.tag == outboundTag).firstOrNull;
     if (newselected != null) {
@@ -93,23 +124,32 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
   }
 
   Future<void> urlTest(String groupTag) async {
+    final revision = ++_urlTestRevision;
+    final frontIsCurrent = ref.read(martenCoreServiceProvider).captureFrontOperationCurrent();
+    bool isCurrent() => revision == _urlTestRevision && state.hasValue && frontIsCurrent();
     loggy.debug("testing proxy group");
     if (state case AsyncData()) {
       await ref.read(hapticServiceProvider.notifier).lightImpact();
+      if (!isCurrent()) return;
       final localTargets = await _connectedRoutePingTargets();
+      if (!isCurrent()) return;
       if (localTargets.isNotEmpty) {
         final profileId = ref.read(activeProfileProvider).valueOrNull?.id;
         if (profileId != null) {
-          await _pingConnectedRoute(profileId, localTargets);
+          await _pingConnectedRoute(profileId, localTargets, isCurrent);
           return;
         }
       }
-      await ref.read(proxyRepositoryProvider).urlTest(groupTag).getOrElse((err) {
+      final result = await ref.read(proxyRepositoryProvider).urlTest(groupTag).run();
+      result.match<void>((err) {
+        if (!isCurrent() || err.isCancellation) return;
         loggy.error("error testing group", err);
         throw err;
-      }).run();
+      }, (_) {});
     }
   }
+
+  int _urlTestRevision = 0;
 
   Future<List<LocalOutbound>> _connectedRoutePingTargets() async {
     final connection = ref.read(connectionNotifierProvider).valueOrNull ?? const Disconnected();
@@ -120,18 +160,25 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
     return connectedRoutePingOutbounds(outbounds, [group.selected.tag]);
   }
 
-  Future<void> _pingConnectedRoute(String profileId, List<LocalOutbound> targets) async {
-    final localPing = ref.read(localPingProvider.notifier)..markPending(profileId, targets);
-    final result = await ref.read(connectionRepositoryProvider).measureConnectedRouteDelay().run();
-    await result.match(
-      (failure) {
-        loggy.warning('core connected-route ping failed; trying endpoint fallback', failure);
-        return localPing.pingAll(profileId, targets, mode: LocalPingMode.connectedRoute);
-      },
-      (delay) {
-        localPing.record(profileId, targets.first.tag, delay);
-        return Future<void>.value();
-      },
-    );
+  Future<void> _pingConnectedRoute(String profileId, List<LocalOutbound> targets, bool Function() isCurrent) async {
+    final localPing = ref.read(localPingProvider.notifier);
+    final pending = localPing.beginPending(profileId, targets);
+    try {
+      final result = await ref.read(connectionRepositoryProvider).measureConnectedRouteDelay().run();
+      if (!isCurrent()) return;
+      await result.match(
+        (failure) {
+          if (failure.isCancellation) return Future<void>.value();
+          loggy.warning('core connected-route ping failed; trying endpoint fallback', failure);
+          return localPing.pingAll(profileId, targets, mode: LocalPingMode.connectedRoute);
+        },
+        (delay) {
+          localPing.recordPending(profileId, pending, targets.first.tag, delay);
+          return Future<void>.value();
+        },
+      );
+    } finally {
+      localPing.finishPending(profileId, pending);
+    }
   }
 }

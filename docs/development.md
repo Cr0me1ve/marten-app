@@ -40,7 +40,9 @@ Some generated protocol bindings reflect interfaces provided by the native runti
 
 This repository deliberately excludes `marten-core` and release runtime artifacts such as Android AARs and iOS frameworks. They must be obtained or built through the authorized release process before packaging a native release. The preparation targets in the [Makefile](../Makefile) identify the required integration points.
 
-Firebase configuration files are also intentionally absent. They are only needed for optional Android push support and opt-in Crashlytics reporting; builds without them should keep both integrations disabled while preserving normal app behavior.
+Optional Firebase uses the local configuration paths in the [README](../README.md). Apple builds also use the developer's own Xcode signing settings; the signed macOS app and helper must use the same Apple signing team.
+
+Android can load automatic split-tunneling lists from an HTTPS directory provided at build time as `MARTEN_APP_CATALOG_URL`. Builds can optionally set `MARTEN_APP_CATALOG_FEEDBACK_URL` to an HTTPS issue creation page. Manual split-tunneling rules work without either configuration.
 
 ## Keeping a working tree safe
 

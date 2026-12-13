@@ -13,6 +13,7 @@ import 'package:marten/features/proxy/model/ip_info_entity.dart' as oldipinfo;
 import 'package:marten/features/proxy/model/proxy_failure.dart';
 import 'package:marten/martencore/generated/v2/hcore/hcore.pb.dart';
 import 'package:marten/martencore/init_signal.dart';
+import 'package:marten/martencore/marten_core_service_provider.dart';
 import 'package:marten/utils/riverpod_utils.dart';
 import 'package:marten/utils/utils.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -78,6 +79,11 @@ class IpInfoNotifier extends _$IpInfoNotifier with AppLogger {
 class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
   @override
   Stream<OutboundInfo> build() async* {
+    _urlTestRevision++;
+    ref.onDispose(() => _urlTestRevision++);
+    ref.listen(connectionNotifierProvider, (previous, next) {
+      if (previous?.valueOrNull != next.valueOrNull) _urlTestRevision++;
+    });
     // ref.disposeDelay(const Duration(seconds: 20));
     ref.watch(coreRestartSignalProvider);
     final serviceRunning = await ref.watch(serviceRunningProvider.future);
@@ -92,24 +98,33 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
   }
 
   final _urlTestThrottler = Throttler(const Duration(seconds: 1));
+  int _urlTestRevision = 0;
 
   Future<void> urlTest(String? groupTag_) async {
+    final revision = ++_urlTestRevision;
+    final frontIsCurrent = ref.read(martenCoreServiceProvider).captureFrontOperationCurrent();
+    bool isCurrent() => revision == _urlTestRevision && state.hasValue && frontIsCurrent();
     final groupTag = groupTag_ ?? "";
     _urlTestThrottler(() async {
+      if (!isCurrent()) return;
       if (state case AsyncData()) {
         await ref.read(hapticServiceProvider.notifier).lightImpact();
+        if (!isCurrent()) return;
         final localTargets = await _connectedRoutePingTargets();
+        if (!isCurrent()) return;
         if (localTargets.isNotEmpty) {
           final profileId = ref.read(activeProfileProvider).valueOrNull?.id;
           if (profileId != null) {
-            await _pingConnectedRoute(profileId, localTargets);
+            await _pingConnectedRoute(profileId, localTargets, isCurrent);
             return;
           }
         }
-        await ref.read(proxyRepositoryProvider).urlTest(groupTag).getOrElse((err) {
+        final result = await ref.read(proxyRepositoryProvider).urlTest(groupTag).run();
+        result.match<void>((err) {
+          if (!isCurrent() || err.isCancellation) return;
           loggy.warning("error testing group", err);
           throw err;
-        }).run();
+        }, (_) {});
       }
     });
   }
@@ -123,18 +138,25 @@ class ActiveProxyNotifier extends _$ActiveProxyNotifier with AppLogger {
     return connectedRoutePingOutbounds(outbounds, [active.tag]);
   }
 
-  Future<void> _pingConnectedRoute(String profileId, List<LocalOutbound> targets) async {
-    final localPing = ref.read(localPingProvider.notifier)..markPending(profileId, targets);
-    final result = await ref.read(connectionRepositoryProvider).measureConnectedRouteDelay().run();
-    await result.match(
-      (failure) {
-        loggy.warning('core connected-route ping failed; trying endpoint fallback', failure);
-        return localPing.pingAll(profileId, targets, mode: LocalPingMode.connectedRoute);
-      },
-      (delay) {
-        localPing.record(profileId, targets.first.tag, delay);
-        return Future<void>.value();
-      },
-    );
+  Future<void> _pingConnectedRoute(String profileId, List<LocalOutbound> targets, bool Function() isCurrent) async {
+    final localPing = ref.read(localPingProvider.notifier);
+    final pending = localPing.beginPending(profileId, targets);
+    try {
+      final result = await ref.read(connectionRepositoryProvider).measureConnectedRouteDelay().run();
+      if (!isCurrent()) return;
+      await result.match(
+        (failure) {
+          if (failure.isCancellation) return Future<void>.value();
+          loggy.warning('core connected-route ping failed; trying endpoint fallback', failure);
+          return localPing.pingAll(profileId, targets, mode: LocalPingMode.connectedRoute);
+        },
+        (delay) {
+          localPing.recordPending(profileId, pending, targets.first.tag, delay);
+          return Future<void>.value();
+        },
+      );
+    } finally {
+      localPing.finishPending(profileId, pending);
+    }
   }
 }

@@ -9,12 +9,96 @@ import org.junit.Test
 
 class FirebaseDefaultsSourceGuardTest {
     @Test
-    fun `crashlytics defaults do not require configured Firebase projects`() {
+    fun `Firebase collection defaults remain disabled until current consent`() {
         val manifest = sourceFromRoot("src/main/AndroidManifest.xml")
+        val iosInfoPlist = sourceFromRoot("../ios/Runner/Info.plist")
+        val macosInfoPlist = sourceFromRoot("../macos/Runner/Info.plist")
+
         assertTrue(
-            "android manifest must keep crashlytics collection disabled until VPN route admission",
+            "Android must keep crash reporting disabled until consent and VPN route admission",
             hasAndroidManifestMetadataValue(manifest, "firebase_crashlytics_collection_enabled", false),
         )
+        assertTrue(
+            "Android messaging auto-init must remain disabled before push consent",
+            hasAndroidManifestMetadataValue(manifest, "firebase_messaging_auto_init_enabled", false),
+        )
+        assertTrue(
+            "iOS Crashlytics collection must be disabled by default",
+            hasPlistBooleanValue(iosInfoPlist, "FirebaseCrashlyticsCollectionEnabled", false),
+        )
+        assertTrue(
+            "iOS messaging auto-init must be disabled by default",
+            hasPlistBooleanValue(iosInfoPlist, "FirebaseMessagingAutoInitEnabled", false),
+        )
+        assertTrue(
+            "macOS Crashlytics collection must be disabled by default",
+            hasPlistBooleanValue(macosInfoPlist, "FirebaseCrashlyticsCollectionEnabled", false),
+        )
+        assertTrue(
+            "macOS messaging auto-init must be disabled by default",
+            hasPlistBooleanValue(macosInfoPlist, "FirebaseMessagingAutoInitEnabled", false),
+        )
+    }
+
+    @Test
+    fun `Apple Firebase resources are optional and configure only after consent`() {
+        val iosProject = sourceFromCandidates(
+            listOf(
+                "ios/Runner.xcodeproj/project.pbxproj",
+                "../ios/Runner.xcodeproj/project.pbxproj",
+                "../../ios/Runner.xcodeproj/project.pbxproj",
+            ),
+        )
+        val macosProject = sourceFromCandidates(
+            listOf(
+                "macos/Runner.xcodeproj/project.pbxproj",
+                "../macos/Runner.xcodeproj/project.pbxproj",
+                "../../macos/Runner.xcodeproj/project.pbxproj",
+            ),
+        )
+        val iosAppDelegate = sourceFromRoot("../ios/Runner/AppDelegate.swift")
+        val macosWindow = sourceFromRoot("../macos/Runner/MainFlutterWindow.swift")
+
+        for (project in listOf(iosProject, macosProject)) {
+            assertFalse(
+                "the default Firebase plist must not be a project file reference",
+                project.contains("/* GoogleService-Info.plist */ = {isa = PBXFileReference"),
+            )
+            assertFalse(
+                "the default Firebase plist must not be copied into app resources",
+                project.contains("GoogleService-Info.plist in Resources"),
+            )
+            val firebasePhase = project.substringAfter(
+                "/* [firebase_crashlytics] Crashlytics Upload Symbols */ = {",
+                "",
+            ).substringBefore("\n\t\t};")
+            assertTrue(
+                "the build phase must use an optional source plist under Runner",
+                project.contains("Runner/MartenFirebase-Info.plist"),
+            )
+            assertTrue(
+                "the default plist must be cleared from the built app",
+                firebasePhase.contains("rm -f \\\"\${resource_dir}/GoogleService-Info.plist\\\""),
+            )
+            assertTrue(
+                "the custom plist must only be copied when an optional source plist exists",
+                firebasePhase.contains("if [ ! -f \\\"\${source_plist}\\\" ]; then") &&
+                    firebasePhase.contains("cp \\\"\${source_plist}\\\" \\\"\${firebase_plist}\\\""),
+            )
+            assertTrue(
+                "a stale custom plist must be removed when the optional source is absent",
+                firebasePhase.contains("rm -f \\\"\${firebase_plist}\\\""),
+            )
+            assertFalse(
+                "the optional plist must not be copied unconditionally as a project resource",
+                project.contains("MartenFirebase-Info.plist in Resources"),
+            )
+        }
+        assertTrue("iOS must include optional Firebase setup on a consent-gated channel", iosAppDelegate.contains("MartenOptionalFirebase"))
+        assertTrue("iOS Firebase options must be prepared only when Dart invokes the optional channel", iosAppDelegate.contains("prepareOptionalFirebase()"))
+        assertTrue("macOS Firebase options must be prepared only when Dart invokes the optional channel", macosWindow.contains("app.marten.client/optional_firebase"))
+        assertTrue("the native setup must verify disclosure and an enabled optional choice", iosAppDelegate.contains("guard accepted && (diagnostics || push)"))
+        assertTrue("the native setup must verify disclosure and an enabled optional choice", macosWindow.contains("guard accepted && (diagnostics || push)"))
     }
 
     @Test
@@ -77,6 +161,15 @@ class FirebaseDefaultsSourceGuardTest {
         } else {
             match.equals("false", ignoreCase = true)
         }
+    }
+
+    private fun hasPlistBooleanValue(plist: String, key: String, expected: Boolean): Boolean {
+        val pattern = Pattern.compile(
+            """<key>$key</key>\s*<(true|false)\/>""",
+            Pattern.DOTALL,
+        )
+        val match = pattern.matcher(plist).takeIf { it.find() } ?: return false
+        return match.group(1) == expected.toString()
     }
 
     private fun sourceFromRoot(relative: String): String = sourceFromCandidates(

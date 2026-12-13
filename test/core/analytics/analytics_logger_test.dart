@@ -7,9 +7,20 @@ import 'package:marten/core/analytics/crash_reporting_backend.dart';
 import 'package:marten/features/proxy/model/proxy_failure.dart';
 
 void main() {
+  CrashlyticsLoggyIntegration reporterFor(FakeCrashReportingBackend backend, {int? contextLimit}) {
+    final reporter = contextLimit == null
+        ? CrashlyticsLoggyIntegration(backend: backend)
+        : CrashlyticsLoggyIntegration(backend: backend, contextLineLengthLimit: contextLimit);
+    addTearDown(() async {
+      await reporter.flush();
+      await reporter.disable();
+    });
+    return reporter;
+  }
+
   test('disabled reporting keeps context local and uploads nothing', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     reporter.onLog(LogRecord(LogLevel.error, 'early startup error', 'test', StateError('not uploaded')));
     reporter.setContextCollectionEnabled(true);
@@ -26,7 +37,7 @@ void main() {
 
   test('enabled privacy-safe reporter redacts and logs each unique context message', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     reporter.setContextCollectionEnabled(true);
     await reporter.enable();
@@ -63,7 +74,7 @@ void main() {
 
   test('optionally discards unsent reports before enabling collection', () async {
     final discardingBackend = FakeCrashReportingBackend();
-    final discardingReporter = CrashlyticsLoggyIntegration(backend: discardingBackend);
+    final discardingReporter = reporterFor(discardingBackend);
 
     await discardingReporter.enable(discardExistingReports: true);
 
@@ -71,7 +82,7 @@ void main() {
     expect(discardingBackend.operations.take(2), <String>['deleteUnsentReports', 'collection:true']);
 
     final retainingBackend = FakeCrashReportingBackend();
-    final retainingReporter = CrashlyticsLoggyIntegration(backend: retainingBackend);
+    final retainingReporter = reporterFor(retainingBackend);
 
     await retainingReporter.enable();
 
@@ -87,7 +98,7 @@ void main() {
 
   test('accepts allowlisted state keys and ignores arbitrary PII-like keys', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.setContext('environment', 'production');
@@ -104,7 +115,7 @@ void main() {
 
   test('keeps a bounded rolling context in exactly forty native context slots', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
 
@@ -137,7 +148,7 @@ void main() {
 
   test('buffers context before enable and seeds it during collection start', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     reporter.setContextCollectionEnabled(true);
     reporter.onLog(LogRecord(LogLevel.info, 'buffered before enable', 'app'));
@@ -154,32 +165,38 @@ void main() {
 
   test('redacts sensitive context and crash data before delivery and bounds line length', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend, contextLineLengthLimit: 120);
-    const secret =
-        'https://edge.example/sub/private-token?access_token=private-access-token person@example.com 192.0.2.10';
+    final reporter = reporterFor(backend, contextLimit: 120);
+    const privateValues = <String>[
+      'https://edge.example/sub/private-subscription-token?access_token=private-access-token',
+      'user=person@example.com',
+      '192.0.2.10',
+      '[2001:db8::42]',
+      '550e8400-e29b-41d4-a716-446655440000',
+      'authorization=Bearer-private-token',
+    ];
+    final secret = privateValues.join(' ');
 
     await reporter.enable();
     reporter.onLog(LogRecord(LogLevel.info, '$secret ${'x' * 200}', 'test'));
     await reporter.recordError(StateError(secret), StackTrace.fromString('at $secret'), reason: 'failed $secret');
 
-    final delivered = <String>[
-      ...backend.customKeys.values.map((value) => value.toString()),
-      ...backend.reports.expand(
-        (report) => <String>[
-          report.error.toString(),
-          report.stackTrace.toString(),
-          report.reason,
-          ...report.information.map((item) => item.toString()),
-        ],
-      ),
-    ].join('\n');
+    final delivered = _allBackendPayloads(backend).join('\n');
 
     expect(backend.customKeys['context_00'].toString().length, lessThanOrEqualTo(120));
-    expect(delivered, isNot(contains('private-token')));
-    expect(delivered, isNot(contains('private-access-token')));
-    expect(delivered, isNot(contains('person@example.com')));
-    expect(delivered, isNot(contains('192.0.2.10')));
+    for (final privateValue in [
+      'edge.example',
+      'private-subscription-token',
+      'private-access-token',
+      'person@example.com',
+      '192.0.2.10',
+      '2001:db8::42',
+      '550e8400-e29b-41d4-a716-446655440000',
+      'Bearer-private-token',
+    ]) {
+      expect(delivered, isNot(contains(privateValue)), reason: privateValue);
+    }
     expect(delivered, contains('[redacted]'));
+    expect(delivered, contains('[redacted-host]'));
 
     await reporter.flush();
 
@@ -188,7 +205,7 @@ void main() {
 
   test('writes log context to native slots and attaches neighboring context to an error', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.onLog(LogRecord(LogLevel.info, 'connection started', 'connection'));
@@ -218,7 +235,7 @@ void main() {
 
   test('logs lifecycle transitions as context updates', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     reporter.setContextCollectionEnabled(true);
     await reporter.enable();
@@ -234,7 +251,7 @@ void main() {
 
   test('keeps explicit recordError working after enabling', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     await reporter.recordError(StateError('manual report failure'), StackTrace.current, reason: 'manual');
@@ -250,7 +267,7 @@ void main() {
 
   test('treats error-level logs without error objects as context-only for core log lines', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.onLog(
@@ -276,7 +293,7 @@ void main() {
   test('gives unrelated null-stack Loggy errors distinct privacy-safe fallback origins', () async {
     const secret = 'https://edge.example/sub/private-token?access_token=private-access-token';
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.onLog(
@@ -312,7 +329,7 @@ void main() {
 
   test('does not create non-fatal events for network or expected failures', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
     final networkError = DioException(requestOptions: RequestOptions(path: '/subscription'));
     const expectedError = ProxyFailure.serviceNotRunning();
 
@@ -329,7 +346,7 @@ void main() {
 
   test('marks layout overflow Flutter errors as non-fatal while keeping general Flutter errors fatal', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.onLog(
@@ -358,7 +375,7 @@ void main() {
 
   test('classifies controlled Flutter and platform dispatcher errors as fatal', () async {
     final backend = FakeCrashReportingBackend();
-    final reporter = CrashlyticsLoggyIntegration(backend: backend);
+    final reporter = reporterFor(backend);
 
     await reporter.enable();
     reporter.onLog(LogRecord(LogLevel.error, 'Flutter Error: widget build failed', 'app', StateError('flutter')));
@@ -374,7 +391,7 @@ void main() {
 
   test('backend failures are fail-safe and disabling clears context and collection', () async {
     final failingBackend = FakeCrashReportingBackend(shouldFail: true);
-    final reporter = CrashlyticsLoggyIntegration(backend: failingBackend);
+    final reporter = reporterFor(failingBackend);
 
     await expectLater(reporter.enable(), completes);
     reporter.onLog(LogRecord(LogLevel.error, 'backend unavailable', 'test', StateError('failure')));
@@ -385,7 +402,7 @@ void main() {
     expect(reporter.contextSnapshot, isEmpty);
 
     final backend = FakeCrashReportingBackend();
-    final enabledReporter = CrashlyticsLoggyIntegration(backend: backend);
+    final enabledReporter = reporterFor(backend);
     await enabledReporter.enable();
     enabledReporter.onLog(LogRecord(LogLevel.info, 'will be cleared', 'test'));
     await enabledReporter.flush();
@@ -400,6 +417,19 @@ void main() {
     expect(_contextSlotKeys.map((key) => backend.customKeys[key]), everyElement(''));
   });
 }
+
+List<String> _allBackendPayloads(FakeCrashReportingBackend backend) => <String>[
+  ...backend.customKeyUpdates.expand((update) => <String>[update.key, update.value.toString()]),
+  ...backend.loggedMessages,
+  ...backend.reports.expand(
+    (report) => <String>[
+      report.error.toString(),
+      report.stackTrace.toString(),
+      report.reason,
+      ...report.information.map((item) => item.toString()),
+    ],
+  ),
+];
 
 final Set<String> _contextSlotKeys = Set<String>.unmodifiable(
   List<String>.generate(crashContextRecordLimit, (slot) => 'context_${slot.toString().padLeft(2, '0')}'),

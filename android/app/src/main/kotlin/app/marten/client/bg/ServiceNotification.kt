@@ -94,6 +94,8 @@ internal class NotificationUpdateGate {
         foregroundActive = true
     }
 
+    fun isForegroundActive(): Boolean = foregroundActive
+
     fun beginStreaming(): Long = streamingGeneration.incrementAndGet()
 
     fun stopStreaming() {
@@ -117,6 +119,49 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
         val flags =
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0) or
                 PendingIntent.FLAG_UPDATE_CURRENT
+
+        /** Fulfils Android's FGS deadline before service-owner/native initialization. */
+        internal fun promote(service: Service, currentStatus: Status = Status.Starting) {
+            val manager = service.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        notificationChannel,
+                        service.getString(R.string.notification_channel_name),
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply { setShowBadge(false) },
+                )
+            }
+            val content = when (currentStatus) {
+                Status.Started -> R.string.status_started
+                Status.Stopping -> R.string.status_stopping
+                else -> R.string.status_starting
+            }
+            val notification = NotificationCompat.Builder(service, notificationChannel)
+                .setShowWhen(false)
+                .setOngoing(true)
+                .setContentTitle("Marten")
+                .setContentText(service.getString(content))
+                .setOnlyAlertOnce(true)
+                .setSmallIcon(R.drawable.ic_stat_logo_sharp)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(
+                    PendingIntent.getActivity(
+                        service,
+                        0,
+                        Intent(service, MainActivity::class.java)
+                            .setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                        flags,
+                    ),
+                )
+                .build()
+            service.startForeground(serviceNotificationId, notification)
+            Log.i("MartenServiceEntry", "foreground_ready elapsed_ms=${SystemClock.elapsedRealtime()}")
+        }
+
+        internal fun clearBootstrap(service: Service) {
+            ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
 
         fun checkPermission(): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -217,6 +262,18 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 .setPackage(Application.application.packageName)
                 .putExtra(Action.EXTRA_KEEP_NOTIFICATION, true),
             flags,
+        )
+    }
+
+    internal fun ensureForeground(profileName: String, currentStatus: Status) {
+        if (notificationUpdateGate.isForegroundActive()) return
+        show(
+            profileName,
+            when (currentStatus) {
+                Status.Started -> R.string.status_started
+                Status.Stopping -> R.string.status_stopping
+                else -> R.string.status_starting
+            },
         )
     }
 

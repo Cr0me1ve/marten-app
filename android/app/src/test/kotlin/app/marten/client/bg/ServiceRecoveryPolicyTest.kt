@@ -263,11 +263,62 @@ class ServiceRecoveryPolicyTest {
             "Trigger.TryBeginFlutterRestart.method -> {",
             "Trigger.ValidateFlutterRestart.method -> {",
         )
+        val validateHandler = sourceSection(
+            methodHandler,
+            "Trigger.ValidateFlutterRestart.method -> {",
+            "Trigger.PrepareFlutterRestart.method -> {",
+        )
         assertTrue(
-            "the platform restart request must await the event-driven lifecycle lease and revalidate status, durable intent, and epoch",
+            "the platform restart request must wait for the event-driven lease, admit it through the active service, and release a rejected lease",
             restartHandler.contains("ServiceLifecycleOwnership.awaitFlutterRestartLease(") &&
-                restartHandler.contains("ServiceLifecycleOwnership.isFlutterRestartLeaseCurrent(token)") &&
+                restartHandler.contains("BoxService.beginFlutterRestart(token)") &&
+                restartHandler.contains("if (token != null && !admitted)") &&
                 restartHandler.contains("ServiceLifecycleOwnership.releaseFlutterRestart(token)"),
+        )
+        assertTrue(
+            "the platform request must reject only terminal cached states and let the service validate exact restart ownership",
+            restartHandler.contains("initialStatus == Status.Stopped || initialStatus == Status.Stopping") &&
+                !restartHandler.contains("initialStatus != Status.Started") &&
+                validateHandler.contains("BoxService.validateFlutterRestart(token)"),
+        )
+
+        val boxService = sourceFile("BoxService.kt")
+        val admissionBridge = sourceSection(
+            boxService,
+            "internal suspend fun beginFlutterRestart(token: Long)",
+            "internal fun prepareFlutterRestart(",
+        )
+        val admission = sourceSection(
+            boxService,
+            "private suspend fun admitFlutterRestart(token: Long)",
+            "private fun prepareFlutterRestartConfig(",
+        )
+        val exactValidator = sourceSection(
+            boxService,
+            "private fun isFlutterRestartCurrent(token: Long)",
+            "private fun isRecoveredFlutterRestartCurrent(token: Long)",
+        )
+        assertTrue(
+            "restart admission must be owned by the active BoxService instance",
+            admissionBridge.contains("activeInstance?.admitFlutterRestart(token) ?: false"),
+        )
+        assertTrue(
+            "accepted restart admission must revalidate the lease and publish Starting while invalidating prior route proof",
+            admission.contains("status.value != Status.Started") &&
+                admission.contains("Settings.startedByUser") &&
+                admission.contains("ServiceLifecycleOwnership.runIfFlutterRestartCurrent(serviceOwnerToken, token)") &&
+                admission.contains("FlutterRestartSession(token, epoch, startGeneration)") &&
+                admission.contains("invalidateVpnDataPlaneProof(") &&
+                admission.contains("status.value = Status.Starting"),
+        )
+        assertTrue(
+            "restart validation must bind token to service owner, session epoch, service generation, and live lease",
+            exactValidator.contains("restart.token == token") &&
+                exactValidator.contains("restart.generation == startGeneration") &&
+                exactValidator.contains("ServiceLifecycleOwnership.isCurrent(serviceOwnerToken)") &&
+                exactValidator.contains("ServiceLifecycleOwnership.isUserSessionEpochCurrent(restart.userSessionEpoch)") &&
+                exactValidator.contains("ServiceLifecycleOwnership.isFlutterRestartLeaseCurrent(token)") &&
+                exactValidator.contains("status.value in setOf(Status.Starting, Status.Started)"),
         )
     }
 
@@ -297,11 +348,14 @@ class ServiceRecoveryPolicyTest {
         val timeout = request.indexOf("timeoutMs = retryDelayMs", waitForChange)
         val rejection = request.indexOf("if (\n                        !ServiceLifecycleOwnership.awaitNativeRecoveryAdmissionChange", retryDelay)
         val stopRetry = request.indexOf("return@launch", rejection)
-        val retryLaunch = request.indexOf("if (launchCoreRecovery(reason, generation))", stopRetry)
+        val retryLaunch = request.indexOf("if (tryLaunch())", stopRetry)
+        val guardedLaunch = request.indexOf("fun tryLaunch(): Boolean = synchronized(lifecycleLock)")
+        val launchPredicate = request.indexOf("currentNetwork() && launchCoreRecovery(reason, generation)", guardedLaunch)
         assertTrue(
-            "a rejected recovery admission must wait for the lifecycle event before retrying native recovery",
+            "a rejected recovery admission must wait for the lifecycle event before the shared guarded launch predicate retries native recovery",
             retryDelay >= 0 && waitForChange > retryDelay && timeout > waitForChange &&
-                rejection > retryDelay && stopRetry > rejection && retryLaunch > stopRetry,
+                rejection > retryDelay && stopRetry > rejection && retryLaunch > stopRetry &&
+                guardedLaunch >= 0 && launchPredicate > guardedLaunch,
         )
         assertFalse(
             "the contended-admission loop must not use the old fixed two-second delay",
@@ -447,7 +501,7 @@ class ServiceRecoveryPolicyTest {
         assertTrue(
             "core cleanup keeps the framework VPN as a full-route packet sink while the exact session remains active",
             cleanup.contains("fun retainVpnForActiveSession(): Boolean") &&
-                cleanup.contains("val retirementOutcome = when") &&
+                cleanup.contains("val retirementOutcome = recoveryStep(trace, RecoveryTrace.Stage.VPN_RELEASE") &&
                 cleanup.contains("val platformVpnRetained = retirementOutcome == PlatformVpnRetirementOutcome.RETAINED") &&
                 cleanup.contains("failClosedVpnInstalled && isFailClosedTunBarrierActive()"),
         )
@@ -472,11 +526,14 @@ class ServiceRecoveryPolicyTest {
         val service = sourceFile("BoxService.kt")
         val recovery = functionBody(service, "recoverMobileCore")
 
-        val cleanup = recovery.indexOf("val cleanupReady = closeFailedRecoveryRuntime(")
+        val cleanup = recovery.indexOf("val cleanupReady = trace.span(RecoveryTrace.Stage.RETRY_CLEANUP")
         val pending = recovery.indexOf("outcome = \"cleanup_pending\"", cleanup)
         val retry = recovery.indexOf("delay(retryDelayMs)", pending)
 
-        assertTrue("each failed recovery attempt must close its predecessor before retry", cleanup >= 0)
+        assertTrue(
+            "each failed recovery attempt must close its predecessor inside the traced retry-cleanup span",
+            cleanup >= 0 && recovery.contains("closeFailedRecoveryRuntime(\"failed core recovery attempt \$attempt\", generation)"),
+        )
         assertTrue("an incomplete close must retain fail-closed recovery rather than return terminally", pending > cleanup)
         assertTrue("cleanup-pending recovery must continue through the common retry delay", retry > pending)
         assertTrue("the recovery lifecycle must report a start", recovery.contains("event = \"core_recovery\"") && recovery.contains("outcome = \"started\""))
@@ -1728,46 +1785,75 @@ class ServiceRecoveryPolicyTest {
 
     @Test
     fun `core recovery retry delay is exponential and capped to preserve battery`() {
-        assertEquals(2_000L, coreRecoveryRetryDelayMs(-1))
-        assertEquals(2_000L, coreRecoveryRetryDelayMs(0))
-        assertEquals(2_000L, coreRecoveryRetryDelayMs(1))
-        assertEquals(4_000L, coreRecoveryRetryDelayMs(2))
-        assertEquals(8_000L, coreRecoveryRetryDelayMs(3))
-        assertEquals(16_000L, coreRecoveryRetryDelayMs(4))
-        assertEquals(32_000L, coreRecoveryRetryDelayMs(5))
-        assertEquals(60_000L, coreRecoveryRetryDelayMs(6))
-        assertEquals(60_000L, coreRecoveryRetryDelayMs(20))
+        val cases = listOf(
+            -1 to 2_000L,
+            0 to 2_000L,
+            1 to 2_000L,
+            2 to 4_000L,
+            3 to 8_000L,
+            4 to 16_000L,
+            5 to 32_000L,
+            6 to 60_000L,
+            20 to 60_000L,
+        )
+        cases.forEach { (attempt, expectedMs) ->
+            assertEquals("attempt=$attempt", expectedMs, coreRecoveryRetryDelayMs(attempt))
+        }
+
+        val delays = (0..40).map(::coreRecoveryRetryDelayMs)
+        assertTrue("retry cadence must never shrink as failures accumulate", delays.zipWithNext().all { (before, after) -> after >= before })
+        assertTrue("retry cadence must stay below the one-minute cap", delays.all { it <= 60_000L })
     }
 
     @Test
     fun `current route proof requires healthy current generation and active user session`() {
-        assertTrue(
-            isCurrentNetworkRouteProof(
-                proofGeneration = 12L,
-                currentGeneration = 12L,
-                routeHealthy = true,
-                userSessionActive = true,
-            ),
-        )
+        assertCurrentProof(name = "current healthy route", proofGeneration = 12L, currentGeneration = 12L, healthy = true, active = true, expected = true)
     }
 
     @Test
     fun `terminal cleanup can complete when descriptor is released even with lingering TUN candidates`() {
-        assertTrue(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 0, serviceStopping = true))
-        assertTrue(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 1, serviceStopping = true))
-        assertTrue(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 2, serviceStopping = true))
-        assertTrue(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = -1, serviceStopping = true))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = true, candidateCount = 0, serviceStopping = true))
+        val cases = listOf(
+            TunCleanupCase("zero candidates", descriptorValid = false, candidateCount = 0, expected = true),
+            TunCleanupCase("one lingering candidate", descriptorValid = false, candidateCount = 1, expected = true),
+            TunCleanupCase("two lingering candidates", descriptorValid = false, candidateCount = 2, expected = true),
+            TunCleanupCase("unknown candidate count", descriptorValid = false, candidateCount = -1, expected = true),
+            TunCleanupCase("descriptor is still retained", descriptorValid = true, candidateCount = 0, expected = false),
+        )
+
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                isTunReleaseCompleteForCleanup(
+                    descriptorValid = case.descriptorValid,
+                    candidateCount = case.candidateCount,
+                    serviceStopping = true,
+                ),
+            )
+        }
     }
 
     @Test
     fun `reconnect cleanup still requires strict zero-candidate TUN quiescence`() {
-        assertTrue(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 0, serviceStopping = false))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 1, serviceStopping = false))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 2, serviceStopping = false))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = 3, serviceStopping = false))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = false, candidateCount = -1, serviceStopping = false))
-        assertFalse(isTunReleaseCompleteForCleanup(descriptorValid = true, candidateCount = 0, serviceStopping = false))
+        val cases = listOf(
+            TunCleanupCase("exactly zero candidates", descriptorValid = false, candidateCount = 0, expected = true),
+            TunCleanupCase("one candidate blocks reconnect", descriptorValid = false, candidateCount = 1, expected = false),
+            TunCleanupCase("multiple candidates block reconnect", descriptorValid = false, candidateCount = 2, expected = false),
+            TunCleanupCase("three candidates block reconnect", descriptorValid = false, candidateCount = 3, expected = false),
+            TunCleanupCase("unknown count blocks reconnect", descriptorValid = false, candidateCount = -1, expected = false),
+            TunCleanupCase("valid descriptor blocks reconnect", descriptorValid = true, candidateCount = 0, expected = false),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                isTunReleaseCompleteForCleanup(
+                    descriptorValid = case.descriptorValid,
+                    candidateCount = case.candidateCount,
+                    serviceStopping = false,
+                ),
+            )
+        }
     }
 
     @Test
@@ -1892,30 +1978,21 @@ class ServiceRecoveryPolicyTest {
 
     @Test
     fun `current route proof rejects stale failed or inactive evidence`() {
-        assertFalse(
-            isCurrentNetworkRouteProof(
-                proofGeneration = 11L,
-                currentGeneration = 12L,
-                routeHealthy = true,
-                userSessionActive = true,
-            ),
+        val cases = listOf(
+            RouteProofCase("stale generation", 11L, 12L, healthy = true, active = true, expected = false),
+            RouteProofCase("failed route", 12L, 12L, healthy = false, active = true, expected = false),
+            RouteProofCase("inactive user session", 12L, 12L, healthy = true, active = false, expected = false),
         )
-        assertFalse(
-            isCurrentNetworkRouteProof(
-                proofGeneration = 12L,
-                currentGeneration = 12L,
-                routeHealthy = false,
-                userSessionActive = true,
-            ),
-        )
-        assertFalse(
-            isCurrentNetworkRouteProof(
-                proofGeneration = 12L,
-                currentGeneration = 12L,
-                routeHealthy = true,
-                userSessionActive = false,
-            ),
-        )
+        cases.forEach { case ->
+            assertCurrentProof(
+                name = case.name,
+                proofGeneration = case.proofGeneration,
+                currentGeneration = case.currentGeneration,
+                healthy = case.healthy,
+                active = case.active,
+                expected = case.expected,
+            )
+        }
     }
 
     @Test
@@ -1939,10 +2016,15 @@ class ServiceRecoveryPolicyTest {
 
     @Test
     fun `core runtime is healthy only when started`() {
-        assertEquals(true, isCoreRuntimeHealthy(CoreStates.STARTED))
-        assertEquals(false, isCoreRuntimeHealthy(CoreStates.STOPPED))
-        assertEquals(false, isCoreRuntimeHealthy(CoreStates.STARTING))
-        assertEquals(false, isCoreRuntimeHealthy(CoreStates.STOPPING))
+        val cases = listOf(
+            CoreStates.STARTED to true,
+            CoreStates.STOPPED to false,
+            CoreStates.STARTING to false,
+            CoreStates.STOPPING to false,
+        )
+        cases.forEach { (state, expected) ->
+            assertEquals("state=$state", expected, isCoreRuntimeHealthy(state))
+        }
         assertEquals(false, isCoreRuntimeHealthy(null))
     }
 
@@ -2051,27 +2133,128 @@ class ServiceRecoveryPolicyTest {
     }
 
     @Test
-    fun `network reset never executes under lifecycle ownership and fails into core recovery`() {
+    fun `network epoch synchronization never executes under lifecycle ownership and fails into core recovery`() {
+        val source = sourceFile("BoxService.kt")
+        val networkTransition = functionBody(source, "synchronizeNetworkTransition")
+        val capturedStartGeneration = networkTransition.indexOf("val start = currentStartGeneration()")
+        val mutexAcquisition = networkTransition.indexOf("networkTransitionMutex.withLock")
+        assertTrue(
+            "the start generation must be captured before a network transition can suspend waiting for the mutex",
+            capturedStartGeneration >= 0 && mutexAcquisition > capturedStartGeneration,
+        )
+
+        val remoteSynchronization = functionBody(sourceFile("RemoteMobile.kt"), "synchronizeNetwork")
+        val capturedRemoteOwner = remoteSynchronization.indexOf("val owner = current ?: error(\"Missing core network owner\")")
+        val workerHandoff = remoteSynchronization.indexOf("return synchronizeBoundCoreNetwork(")
+        assertTrue(
+            "the exact Binder owner must be captured before dispatching network synchronization to a worker",
+            capturedRemoteOwner >= 0 && workerHandoff > capturedRemoteOwner &&
+                remoteSynchronization.contains("owner = owner") &&
+                remoteSynchronization.contains("isOwnerCurrent =") &&
+                remoteSynchronization.contains("exactOwner = exactOwner"),
+        )
+
         val recovery = sourceSection(
-            sourceFile("BoxService.kt"),
+            source,
             "private suspend fun recoverNetworkRoute(",
             "private fun requestRouteWatchdogCheck",
         )
-        val reset = recovery.indexOf("Mobile.resetNetwork")
-        val failure = recovery.indexOf("if (resetResult.isFailure)", reset)
+        val transition = recovery.indexOf("synchronizeNetworkTransition(generation, forceTurncoatCarrier)")
+        val failure = recovery.indexOf("if (resetResult.isFailure)", transition)
         val recoveryRequest = recovery.indexOf("requestCoreRecovery(", failure)
 
-        assertTrue("network recovery must call the native reset", reset >= 0)
+        assertTrue("network recovery must join the native epoch transition", transition >= 0)
         assertFalse(
             "transport reset must not monopolize the lifecycle coordinator needed by Stop/Close",
             recovery.contains("MobileCoreLifecycle.run"),
         )
         assertFalse(
             "transport reset must not hold the lifecycle lock while crossing into native code",
-            recovery.substring(maxOf(0, reset - 400), reset).contains("synchronized(lifecycleLock)"),
+            recovery.substring(maxOf(0, transition - 400), transition).contains("synchronized(lifecycleLock)"),
         )
-        assertTrue("a bounded native reset failure must fail closed into core recovery", failure > reset)
+        assertTrue("a bounded native transition failure must fail closed into core recovery", failure > transition)
         assertTrue("failed reset must request recovery instead of retrying the stuck transport", recoveryRequest > failure)
+
+        val cancellation = recovery.indexOf("resetResult.exceptionOrNull()?.let { if (it is CancellationException) throw it }")
+        val currentEpoch = recovery.indexOf("DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) != generation")
+        assertTrue(
+            "Stop or caller cancellation must propagate before a transition failure can request a core/TUN rebuild",
+            cancellation > transition && currentEpoch > cancellation && failure > currentEpoch,
+        )
+
+        val admission = functionBody(source, "requestCoreRecovery")
+        val networkPredicate = admission.indexOf("fun currentNetwork(): Boolean")
+        val lockedLaunch = admission.indexOf("fun tryLaunch(): Boolean = synchronized(lifecycleLock)")
+        val retryLoop = admission.indexOf(
+            "while (currentCoroutineContext().isActive && shouldWatchCore(generation) && currentNetwork())",
+        )
+        assertTrue(
+            "a deferred recovery must remain pinned to its network generation and stop when that epoch is superseded",
+            networkPredicate >= 0 && admission.contains("DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) == expectedNetworkGeneration") &&
+                lockedLaunch > networkPredicate && retryLoop > lockedLaunch,
+        )
+    }
+
+    @Test
+    fun `deferred core recovery retry ownership follows the physical network epoch`() {
+        val source = sourceFile("BoxService.kt")
+        val generationUpdate = functionBody(source, "updateNetworkGeneration")
+        val recoveryRequest = functionBody(source, "requestCoreRecovery")
+        val stopWatchdog = functionBody(source, "stopCoreWatchdog")
+        val cancelAdmissionRetry = functionBody(source, "cancelCoreRecoveryAdmissionRetry")
+
+        val staleEpochCheck = generationUpdate.indexOf("pendingEpoch != null && pendingEpoch != generation")
+        val detachRetry = generationUpdate.indexOf("coreRecoveryAdmissionRetryJob = null", staleEpochCheck)
+        val clearRetryEpoch = generationUpdate.indexOf("coreRecoveryAdmissionRetryNetworkGeneration = null", detachRetry)
+        val cancelStale = generationUpdate.indexOf("stale?.cancel()", clearRetryEpoch)
+        assertTrue(
+            "a physical generation change must detach and cancel only a retry tagged for a different epoch",
+            source.contains("private fun updateNetworkGeneration(generation: Long) = synchronized(lifecycleLock)") &&
+                generationUpdate.contains("networkGeneration = generation") &&
+                staleEpochCheck >= 0 && detachRetry > staleEpochCheck &&
+                clearRetryEpoch > detachRetry && cancelStale > clearRetryEpoch,
+        )
+
+        val activeRetry = recoveryRequest.indexOf("if (coreRecoveryAdmissionRetryJob?.isActive == true)")
+        val preserveGenericOrSameEpoch = recoveryRequest.indexOf(
+            "if (pendingEpoch == null || pendingEpoch == expectedNetworkGeneration)",
+            activeRetry,
+        )
+        val replaceStaleRetry = recoveryRequest.indexOf("val stale = coreRecoveryAdmissionRetryJob", preserveGenericOrSameEpoch)
+        val clearStaleRetryEpoch = recoveryRequest.indexOf(
+            "coreRecoveryAdmissionRetryNetworkGeneration = null",
+            replaceStaleRetry,
+        )
+        val cancelReplacedRetry = recoveryRequest.indexOf("stale?.cancel()", clearStaleRetryEpoch)
+        assertTrue(
+            "an E2 failure must replace a pending E1 admission retry while generic and same-epoch ownership stays intact",
+            activeRetry >= 0 && preserveGenericOrSameEpoch > activeRetry &&
+                replaceStaleRetry > preserveGenericOrSameEpoch &&
+                clearStaleRetryEpoch > replaceStaleRetry && cancelReplacedRetry > clearStaleRetryEpoch,
+        )
+
+        val installRetry = recoveryRequest.indexOf("coreRecoveryAdmissionRetryJob = scheduled")
+        val tagRetry = recoveryRequest.indexOf("coreRecoveryAdmissionRetryNetworkGeneration = expectedNetworkGeneration", installRetry)
+        val completion = recoveryRequest.indexOf("scheduled.invokeOnCompletion", tagRetry)
+        val exactJobGuard = recoveryRequest.indexOf("if (coreRecoveryAdmissionRetryJob === scheduled)", completion)
+        val completionClearsJob = recoveryRequest.indexOf("coreRecoveryAdmissionRetryJob = null", exactJobGuard)
+        val completionClearsEpoch = recoveryRequest.indexOf(
+            "coreRecoveryAdmissionRetryNetworkGeneration = null",
+            completionClearsJob,
+        )
+        assertTrue(
+            "retry completion must clear its epoch tag only while that exact job still owns admission",
+            installRetry >= 0 && tagRetry > installRetry && completion > tagRetry &&
+                exactJobGuard > completion && completionClearsJob > exactJobGuard &&
+                completionClearsEpoch > completionClearsJob,
+        )
+        assertTrue(
+            "Stop must clear the network-bound admission owner through the shared cancellation path",
+            stopWatchdog.contains("cancelCoreRecoveryAdmissionRetry()") &&
+                cancelAdmissionRetry.contains("coreRecoveryAdmissionRetryNetworkGeneration = null") &&
+                cancelAdmissionRetry.indexOf("coreRecoveryAdmissionRetryNetworkGeneration = null") <
+                cancelAdmissionRetry.indexOf("retryJob?.cancel()"),
+        )
     }
 
     @Test
@@ -2211,7 +2394,10 @@ class ServiceRecoveryPolicyTest {
             "private suspend fun recoverMobileCore",
         )
         assertTrue(request.contains("shouldContinueCoreLifecycleOperation("))
-        assertTrue(request.contains("while (currentCoroutineContext().isActive && shouldWatchCore(generation))"))
+        assertTrue(
+            request.contains("while (currentCoroutineContext().isActive && shouldWatchCore(generation) && currentNetwork())") &&
+                request.contains("DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken) == expectedNetworkGeneration"),
+        )
         assertTrue(request.contains("core recovery admission remains pending"))
 
         val nativeProof = sourceSection(
@@ -3071,6 +3257,42 @@ class ServiceRecoveryPolicyTest {
         mode = 4,
         grpcPort = grpcPort,
         debug = true,
+    )
+
+    private fun assertCurrentProof(
+        name: String,
+        proofGeneration: Long,
+        currentGeneration: Long,
+        healthy: Boolean,
+        active: Boolean,
+        expected: Boolean,
+    ) {
+        assertEquals(
+            name,
+            expected,
+            isCurrentNetworkRouteProof(
+                proofGeneration = proofGeneration,
+                currentGeneration = currentGeneration,
+                routeHealthy = healthy,
+                userSessionActive = active,
+            ),
+        )
+    }
+
+    private data class RouteProofCase(
+        val name: String,
+        val proofGeneration: Long,
+        val currentGeneration: Long,
+        val healthy: Boolean,
+        val active: Boolean,
+        val expected: Boolean,
+    )
+
+    private data class TunCleanupCase(
+        val name: String,
+        val descriptorValid: Boolean,
+        val candidateCount: Int,
+        val expected: Boolean,
     )
 
     private fun sourceFile(name: String): String {

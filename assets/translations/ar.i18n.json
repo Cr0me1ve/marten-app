@@ -235,7 +235,7 @@
         "title": "التوجيه",
         "perAppProxy": {
           "title": "بروكسي لكل تطبيق",
-          "hideSysApps": "إخفاء تطبيقات النظام",
+          "showAllApps": "عرض جميع التطبيقات",
           "options": {
             "import": {
               "clipboard": "استيراد التحديد من الحافظة",

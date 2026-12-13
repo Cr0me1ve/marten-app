@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -81,9 +82,19 @@ final class _RecordingProfileRepository implements ProfileRepository {
 
   final RemoteProfileEntity profile;
   final List<CancelToken?> updateTokens = [];
+  final List<({String id, bool allowRemoteRecovery})> rawConfigRequests = [];
+  final Map<bool, Either<ProfileFailure, String>> rawConfigResults = {};
+  final Completer<void> refreshStarted = Completer<void>();
+  Completer<Either<ProfileFailure, Unit>>? refreshGate;
 
   @override
-  TaskEither<ProfileFailure, ProfileEntity?> getById(String id) => TaskEither.right(profile);
+  TaskEither<ProfileFailure, ProfileEntity?> getById(String id) => TaskEither.right(id == profile.id ? profile : null);
+
+  @override
+  TaskEither<ProfileFailure, String> getRawConfig(String id, {bool allowRemoteRecovery = true}) => TaskEither(() async {
+    rawConfigRequests.add((id: id, allowRemoteRecovery: allowRemoteRecovery));
+    return rawConfigResults[allowRemoteRecovery] ?? right('healthy local config');
+  });
 
   @override
   TaskEither<ProfileFailure, Unit> refreshRemote(
@@ -91,8 +102,13 @@ final class _RecordingProfileRepository implements ProfileRepository {
     CancelToken? cancelToken,
     bool validate = true,
   }) {
-    updateTokens.add(cancelToken);
-    return TaskEither.right(unit);
+    return TaskEither(() async {
+      updateTokens.add(cancelToken);
+      final gate = refreshGate;
+      if (gate == null) return right(unit);
+      if (!refreshStarted.isCompleted) refreshStarted.complete();
+      return gate.future;
+    });
   }
 
   @override
@@ -142,13 +158,14 @@ void main() {
     required String category,
     required String errorType,
     required String httpStatusClass,
+    String caseName = 'diagnostic mapping',
   }) {
     final diagnostic = ProfileAutoUpdateService.failureDiagnostic(failure);
 
     expect(diagnostic, profileRefreshFailureDiagnostic(failure));
-    expect(diagnostic.category, category);
-    expect(diagnostic.errorType, errorType);
-    expect(diagnostic.httpStatusClass, httpStatusClass);
+    expect(diagnostic.category, category, reason: caseName);
+    expect(diagnostic.errorType, errorType, reason: caseName);
+    expect(diagnostic.httpStatusClass, httpStatusClass, reason: caseName);
     expect(diagnostic.category, matches(RegExp(r'^[a-z_]+$')));
     expect(diagnostic.errorType, matches(RegExp(r'^[a-z_]+$')));
     expect(diagnostic.httpStatusClass, matches(RegExp(r'^(none|[1-5]xx|other)$')));
@@ -240,6 +257,7 @@ void main() {
           category: testCase.category,
           errorType: testCase.errorType,
           httpStatusClass: testCase.httpStatusClass,
+          caseName: testCase.name,
         );
       }
     });
@@ -303,6 +321,7 @@ void main() {
           category: testCase.category,
           errorType: testCase.errorType,
           httpStatusClass: testCase.httpStatusClass,
+          caseName: testCase.name,
         );
       }
     });
@@ -325,36 +344,42 @@ void main() {
     test('classifies every explicit profile failure variant', () {
       final cases = [
         (
+          name: 'not found',
           failure: const ProfileFailure.notFound(),
           category: 'profile_not_found',
           errorType: 'profile_not_found',
           httpStatusClass: 'none',
         ),
         (
+          name: 'invalid URL',
           failure: const ProfileFailure.invalidUrl(sensitiveMessage),
           category: 'validation',
           errorType: 'invalid_url',
           httpStatusClass: 'none',
         ),
         (
+          name: 'invalid config',
           failure: const ProfileFailure.invalidConfig(sensitiveMessage),
           category: 'validation',
           errorType: 'invalid_config',
           httpStatusClass: 'none',
         ),
         (
+          name: 'user cancellation',
           failure: const ProfileFailure.cancelByUser(sensitiveMessage),
           category: 'cancelled',
           errorType: 'cancelled_by_user',
           httpStatusClass: 'none',
         ),
         (
+          name: 'device mismatch',
           failure: const ProfileFailure.deviceMismatch(sensitiveMessage),
           category: 'authorization',
           errorType: 'device_mismatch',
           httpStatusClass: '4xx',
         ),
         (
+          name: 'device limit',
           failure: const ProfileFailure.deviceLimit(),
           category: 'authorization',
           errorType: 'device_limit',
@@ -368,23 +393,31 @@ void main() {
           category: testCase.category,
           errorType: testCase.errorType,
           httpStatusClass: testCase.httpStatusClass,
+          caseName: testCase.name,
         );
       }
     });
   });
 
-  group('ProfileAutoUpdateService background cancellation', () {
-    RemoteProfileEntity profile() => RemoteProfileEntity(
+  group('ProfileAutoUpdateService update lifecycle', () {
+    RemoteProfileEntity profile({DateTime? lastUpdate, UserOverride? userOverride}) => RemoteProfileEntity(
       id: 'remote-profile',
       active: true,
       name: 'Remote profile',
       url: 'https://example.test/subscription',
-      lastUpdate: DateTime.utc(2026),
+      lastUpdate: lastUpdate ?? DateTime.utc(2026),
+      userOverride: userOverride,
     );
 
+    void overrideMacOSPlatform() {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+    }
+
     Future<({ProfileAutoUpdateService service, _RecordingProfileRepository repository, ProviderContainer container})>
-    newService() async {
-      final repository = _RecordingProfileRepository(profile());
+    newService({RemoteProfileEntity? remoteProfile}) async {
+      final repository = _RecordingProfileRepository(remoteProfile ?? profile());
       final container = ProviderContainer(
         overrides: [profileRepositoryProvider.overrideWith((_) => Future.value(repository))],
       );
@@ -393,8 +426,8 @@ void main() {
     }
 
     Future<({ProfileAutoUpdateService service, _RecordingProfileRepository repository, ProviderContainer container})>
-    newServiceWithAdmission(StrictVpnEgressAdmission admission) async {
-      final repository = _RecordingProfileRepository(profile());
+    newServiceWithAdmission(StrictVpnEgressAdmission admission, {RemoteProfileEntity? remoteProfile}) async {
+      final repository = _RecordingProfileRepository(remoteProfile ?? profile());
       final container = ProviderContainer(
         overrides: [profileRepositoryProvider.overrideWith((_) => Future.value(repository))],
       );
@@ -428,11 +461,16 @@ void main() {
 
     test('passively waits for VPN admission and coalesces repeated profile requests', () async {
       final admission = _BlockingEgressAdmission();
+      addTearDown(() {
+        if (!admission.released.isCompleted) admission.released.complete();
+      });
       final context = await newServiceWithAdmission(admission);
 
       final first = context.service.updateProfile('remote-profile', force: true);
       await admission.entered.future;
       final second = context.service.updateProfile('remote-profile', force: true);
+
+      expect(identical(first, second), isTrue, reason: 'covered requests receive the in-flight refresh future');
 
       expect(
         context.repository.updateTokens,
@@ -452,6 +490,136 @@ void main() {
         hasLength(1),
         reason: 'release runs exactly one repository upsert for the profile',
       );
+    });
+
+    test('a failed refresh releases its coalescing slot so a later request can retry', () async {
+      final context = await newService();
+      final gate = context.repository.refreshGate = Completer<Either<ProfileFailure, Unit>>();
+
+      final first = context.service.updateProfile('remote-profile', force: true);
+      await context.repository.refreshStarted.future.timeout(const Duration(seconds: 5));
+      final overlapping = context.service.updateProfile('remote-profile', force: true);
+      expect(identical(first, overlapping), isTrue);
+      expect(context.repository.updateTokens, hasLength(1));
+
+      gate.complete(left(const ProfileFailure.invalidConfig('temporary response rejected')));
+      final results = await Future.wait([first, overlapping]);
+      expect(results.map((result) => result?.outcome), everyElement(ProfileAutoUpdateOutcome.failed));
+      expect(context.repository.updateTokens, hasLength(1));
+
+      context.repository.refreshGate = null;
+      final retry = await context.service.updateProfile('remote-profile', force: true);
+
+      expect(retry?.outcome, ProfileAutoUpdateOutcome.updated);
+      expect(context.repository.updateTokens, hasLength(2));
+    });
+
+    test('skips a not-due macOS update when the local cached config is healthy', () async {
+      overrideMacOSPlatform();
+      final now = DateTime.utc(2026, 1, 1);
+      final context = await newService(remoteProfile: profile(lastUpdate: now));
+
+      final result = await context.service.updateProfile('remote-profile', now: now);
+
+      expect(result?.outcome, ProfileAutoUpdateOutcome.skipped);
+      expect(context.repository.rawConfigRequests, [(id: 'remote-profile', allowRemoteRecovery: false)]);
+      expect(context.repository.updateTokens, isEmpty);
+    });
+
+    test('repairs a damaged not-due macOS cache only after strict egress admission', () async {
+      overrideMacOSPlatform();
+      final now = DateTime.utc(2026, 1, 1);
+      final admission = _BlockingEgressAdmission();
+      addTearDown(() {
+        if (!admission.released.isCompleted) admission.released.complete();
+      });
+      final context = await newServiceWithAdmission(admission, remoteProfile: profile(lastUpdate: now));
+      const damagedCache = ProfileFailure.invalidConfig('cached config is damaged');
+      context.repository.rawConfigResults[false] = left(damagedCache);
+      context.repository.rawConfigResults[true] = right('recovered config');
+
+      final pending = context.service.updateProfile('remote-profile', now: now);
+      await admission.entered.future.timeout(const Duration(seconds: 5));
+
+      expect(context.repository.rawConfigRequests, [(id: 'remote-profile', allowRemoteRecovery: false)]);
+      expect(context.repository.updateTokens, isEmpty);
+      expect(admission.operations, ['subscription refresh']);
+
+      admission.released.complete();
+      final result = await pending;
+
+      expect(result?.outcome, ProfileAutoUpdateOutcome.updated);
+      expect(context.repository.rawConfigRequests, [
+        (id: 'remote-profile', allowRemoteRecovery: false),
+        (id: 'remote-profile', allowRemoteRecovery: true),
+      ]);
+      expect(context.repository.updateTokens, isEmpty);
+    });
+
+    test('maps a macOS cache recovery failure to a failed update result', () async {
+      overrideMacOSPlatform();
+      final now = DateTime.utc(2026, 1, 1);
+      final admission = _BlockingEgressAdmission();
+      addTearDown(() {
+        if (!admission.released.isCompleted) admission.released.complete();
+      });
+      final context = await newServiceWithAdmission(admission, remoteProfile: profile(lastUpdate: now));
+      const damagedCache = ProfileFailure.invalidConfig('cached config is damaged');
+      const recoveryFailure = ProfileFailure.notFound();
+      context.repository.rawConfigResults[false] = left(damagedCache);
+      context.repository.rawConfigResults[true] = left(recoveryFailure);
+
+      final pending = context.service.updateProfile('remote-profile', now: now);
+      await admission.entered.future.timeout(const Duration(seconds: 5));
+      admission.released.complete();
+      final result = await pending;
+
+      expect(result?.outcome, ProfileAutoUpdateOutcome.failed);
+      expect(result?.failure, same(recoveryFailure));
+      expect(context.repository.rawConfigRequests, [
+        (id: 'remote-profile', allowRemoteRecovery: false),
+        (id: 'remote-profile', allowRemoteRecovery: true),
+      ]);
+    });
+
+    test('still repairs a damaged cache when periodic updates are disabled for the profile', () async {
+      overrideMacOSPlatform();
+      final now = DateTime.utc(2026, 1, 1);
+      final admission = _BlockingEgressAdmission();
+      addTearDown(() {
+        if (!admission.released.isCompleted) admission.released.complete();
+      });
+      final context = await newServiceWithAdmission(
+        admission,
+        remoteProfile: profile(lastUpdate: now, userOverride: const UserOverride(isAutoUpdateDisable: true)),
+      );
+      context.repository.rawConfigResults[false] = left(const ProfileFailure.invalidConfig('cached config is damaged'));
+      context.repository.rawConfigResults[true] = right('recovered config');
+
+      final pending = context.service.updateProfile('remote-profile', now: now);
+      await admission.entered.future.timeout(const Duration(seconds: 5));
+      admission.released.complete();
+      final result = await pending;
+
+      expect(result?.outcome, ProfileAutoUpdateOutcome.updated);
+      expect(context.repository.rawConfigRequests, [
+        (id: 'remote-profile', allowRemoteRecovery: false),
+        (id: 'remote-profile', allowRemoteRecovery: true),
+      ]);
+    });
+
+    test('skips the network for an opt-out profile with a healthy macOS cache', () async {
+      overrideMacOSPlatform();
+      final now = DateTime.utc(2026, 1, 1);
+      final context = await newService(
+        remoteProfile: profile(lastUpdate: now, userOverride: const UserOverride(isAutoUpdateDisable: true)),
+      );
+
+      final result = await context.service.updateProfile('remote-profile', now: now);
+
+      expect(result?.outcome, ProfileAutoUpdateOutcome.skipped);
+      expect(context.repository.rawConfigRequests, [(id: 'remote-profile', allowRemoteRecovery: false)]);
+      expect(context.repository.updateTokens, isEmpty);
     });
   });
 }

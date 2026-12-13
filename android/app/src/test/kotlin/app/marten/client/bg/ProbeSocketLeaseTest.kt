@@ -48,6 +48,7 @@ class ProbeSocketLeaseTest {
                 try {
                     withTimeout(2_000L) { connected.await() }
                     val peer = withTimeout(2_000L) { accepted.await() }
+                    peer.soTimeout = 1_000
                     withTimeout(2_000L) { probe.cancelAndJoin() }
                     assertTrue("cancellation should close the raw socket", socketRef.get().isClosed)
                     assertTrue("closing the client should make the peer observe EOF", withContext(Dispatchers.IO) {
@@ -142,7 +143,8 @@ class ProbeSocketLeaseTest {
                                 }
                             }
                             withTimeout(1_000L) { connected.await() }
-                            val result = async { delay(20L); "healthy" }.await()
+                            accepted.await() // The losing transport is established before the winner cancels it.
+                            val result = "healthy"
                             loser.cancelAndJoin()
                             result
                         }
@@ -160,39 +162,43 @@ class ProbeSocketLeaseTest {
     }
 
     @Test
-    fun `expiry closes registered raw and tls sockets once in ownership order and rejects late sockets`() {
-        val closeOrder = Collections.synchronizedList(mutableListOf<String>())
-        val lease = ProbeSocketLease()
-        val raw = RecordingSocket("raw", closeOrder)
-        val tls = RecordingSocket("tls", closeOrder)
-
-        assertTrue(lease.own(raw))
-        assertTrue(lease.own(tls))
-        lease.expire()
-        lease.expire()
-        lease.close()
-        lease.close()
-
-        assertTrue(lease.expired)
-        assertEquals(listOf("raw", "tls"), closeOrder.toList())
-        assertFalse("a late socket must not become owned after expiry", lease.own(RecordingSocket("late", closeOrder)))
-        assertEquals(listOf("raw", "tls", "late"), closeOrder.toList())
+    fun `normal close and expiry release each owned socket once and reject late publication`() {
+        for (expired in listOf(false, true)) {
+            val closeOrder = Collections.synchronizedList(mutableListOf<String>())
+            val lease = ProbeSocketLease()
+            val raw = RecordingSocket("raw", closeOrder)
+            val tls = RecordingSocket("tls", closeOrder)
+            assertTrue(lease.own(raw))
+            assertTrue("duplicate ownership must be idempotent", lease.own(raw))
+            assertTrue(lease.own(tls))
+            if (expired) lease.expire() else lease.close()
+            lease.expire()
+            lease.close()
+            assertEquals("the first terminal action owns expiry classification", expired, lease.expired)
+            assertEquals(listOf("raw", "tls"), closeOrder.toList())
+            assertFalse(lease.own(RecordingSocket("late", closeOrder)))
+            assertEquals(listOf("raw", "tls", "late"), closeOrder.toList())
+        }
     }
 
     @Test
-    fun `late tls publication after raw expiry is closed immediately`() {
-        val closeOrder = Collections.synchronizedList(mutableListOf<String>())
+    fun `failure closing raw transport still closes TLS and rejects its late replacement`() {
+        val closeOrder = mutableListOf<String>()
         val lease = ProbeSocketLease()
-        val raw = RecordingSocket("raw", closeOrder)
-        val tls = RecordingSocket("tls", closeOrder)
-
+        val raw = object : Socket() {
+            override fun close() {
+                closeOrder.add("raw")
+                throw IOException("scripted close failure")
+            }
+        }
         assertTrue(lease.own(raw))
+        assertTrue(lease.own(RecordingSocket("tls", closeOrder)))
         lease.expire()
-        assertFalse(lease.own(tls))
+        assertTrue(lease.expired)
+        assertFalse(lease.own(RecordingSocket("late tls", closeOrder)))
         lease.close()
         lease.expire()
-
-        assertEquals(listOf("raw", "tls"), closeOrder.toList())
+        assertEquals(listOf("raw", "tls", "late tls"), closeOrder)
     }
 
     @Test

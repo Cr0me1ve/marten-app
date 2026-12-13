@@ -428,7 +428,10 @@ void main() {
       final foregroundBuild = _extractFunctionBlock(foreground, 'Stream<ProfileUpdateStatus?> build()');
       expect(foregroundBuild, isNotEmpty);
       expect(foregroundBuild.indexOf('Timer(initialStartupDelay'), isNonNegative);
-      expect(foregroundBuild.indexOf('UiIdleGate(debugLabel:'), greaterThan(foregroundBuild.indexOf('Timer(initialStartupDelay')));
+      expect(
+        foregroundBuild.indexOf('UiIdleGate(debugLabel:'),
+        greaterThan(foregroundBuild.indexOf('Timer(initialStartupDelay')),
+      );
       expect(foregroundBuild, contains('startupIdle?.cancel()'));
       expect(foregroundBuild, isNot(contains('scheduleTask')));
       expect(foregroundBuild, isNot(contains('Timer.periodic')));
@@ -507,33 +510,32 @@ void main() {
       expect(cache, lessThan(returnStatus));
     });
 
-    test('tracks a native recovery only when a running core enters platform starting', () {
-      expect(startsNativePlatformRecovery(const CoreStatus.started(), const CoreStatus.starting()), isTrue);
-      expect(startsNativePlatformRecovery(const CoreStatus.stopped(), const CoreStatus.starting()), isFalse);
-      expect(startsNativePlatformRecovery(const CoreStatus.starting(), const CoreStatus.starting()), isFalse);
-    });
-
-    test('keeps native recovery runtime stop events visible as connecting', () {
-      expect(
-        coreStatusAfterRuntimeEvent(const CoreStatus.started(), nativeRecoveryInProgress: true),
+    group('runtime events cannot publish an unverified native recovery', () {
+      final statuses = <CoreStatus>[
+        const CoreStatus.stopped(),
         const CoreStatus.starting(),
-        reason: 'a runtime Started event is not Android route verification',
-      );
-      expect(
-        coreStatusAfterRuntimeEvent(const CoreStatus.stopping(), nativeRecoveryInProgress: true),
-        const CoreStatus.starting(),
-      );
-      expect(
-        coreStatusAfterRuntimeEvent(const CoreStatus.stopped(), nativeRecoveryInProgress: true),
-        const CoreStatus.starting(),
-      );
-      expect(
-        coreStatusAfterRuntimeEvent(
-          const CoreStatus.stopped(alert: CoreAlert.startService),
-          nativeRecoveryInProgress: true,
-        ),
-        const CoreStatus.stopped(alert: CoreAlert.startService),
-      );
+        const CoreStatus.started(),
+        const CoreStatus.stopping(),
+      ];
+      for (var previousIndex = 0; previousIndex < statuses.length; previousIndex++) {
+        for (var nextIndex = 0; nextIndex < statuses.length; nextIndex++) {
+          final previous = statuses[previousIndex];
+          final next = statuses[nextIndex];
+          test('recovery ownership $previous -> $next', () {
+            expect(startsNativePlatformRecovery(previous, next), previousIndex == 2 && nextIndex == 1);
+          });
+        }
+      }
+      for (final runtime in statuses) {
+        test('unverified recovery masks runtime $runtime but preserves normal events', () {
+          expect(coreStatusAfterRuntimeEvent(runtime, nativeRecoveryInProgress: true), const CoreStatus.starting());
+          expect(coreStatusAfterRuntimeEvent(runtime, nativeRecoveryInProgress: false), runtime);
+        });
+      }
+      test('a terminal runtime error remains visible during recovery', () {
+        const failed = CoreStatus.stopped(alert: CoreAlert.startService, message: 'failed');
+        expect(coreStatusAfterRuntimeEvent(failed, nativeRecoveryInProgress: true), failed);
+      });
     });
 
     test('manual stop clears native recovery before coalesced stop checks', () {
@@ -657,40 +659,136 @@ void main() {
       );
     });
 
-    test('skips duplicate stop only after both runtime and Android service stopped', () {
-      expect(isRedundantCoreStop(const CoreStatus.stopped(), const CoreStatus.stopped()), isTrue);
-      expect(isRedundantCoreStop(const CoreStatus.stopped(), const CoreStatus.stopping()), isFalse);
-      expect(isRedundantCoreStop(const CoreStatus.stopping(), const CoreStatus.stopped()), isFalse);
-      expect(isRedundantCoreStop(const CoreStatus.stopped(), null), isFalse);
+    group('duplicate Stop admission', () {
+      final statuses = <CoreStatus?>[
+        null,
+        const CoreStatus.stopped(),
+        const CoreStatus.starting(),
+        const CoreStatus.started(),
+        const CoreStatus.stopping(),
+      ];
+      for (final runtime in statuses.whereType<CoreStatus>()) {
+        for (final platform in statuses) {
+          test('runtime=$runtime, platform=$platform', () {
+            expect(
+              isRedundantCoreStop(runtime, platform),
+              runtime is CoreStopped && platform is CoreStopped,
+              reason: 'both owners must have completed teardown before Stop may coalesce',
+            );
+          });
+        }
+      }
     });
 
-    test('Android leaves shutdown to the authoritative platform stop while other platforms pre-stop over gRPC', () {
+    test('Android, Windows, and macOS use the authoritative native stop', () {
       expect(shouldAttemptGracefulGrpcStop(isAndroid: true), isFalse);
       expect(shouldAttemptGracefulGrpcStop(isAndroid: false), isTrue);
+      expect(shouldAttemptGracefulGrpcStop(isAndroid: false, isWindows: true), isFalse);
+      expect(shouldAttemptGracefulGrpcStop(isAndroid: false, isMacOS: true), isFalse);
+    });
+
+    test('macOS stop bypasses the gRPC pre-stop and always reaches platform cleanup', () {
+      final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
+      final stopBlock = _extractFunctionBlock(source, 'Future<Either<String, Unit>> _stopOnce() async');
+      expect(stopBlock, isNotEmpty);
+
+      final macosPolicy = stopBlock.indexOf('isMacOS: Platform.isMacOS,');
+      final grpcPreStop = stopBlock.indexOf('await core.bgClient.stop(');
+      final nativeOwnerLog = stopBlock.indexOf('loggy.debug("platform owns authoritative core stop");');
+      final platformStop = stopBlock.indexOf('final platformStopped = await core.stop().timeout(');
+
+      expect(macosPolicy, isNonNegative);
+      expect(grpcPreStop, greaterThan(macosPolicy));
+      expect(nativeOwnerLog, greaterThan(grpcPreStop));
+      expect(platformStop, greaterThan(nativeOwnerLog));
     });
   });
 
   group('restart settlement', () {
+    test('macOS and Windows restart use native Stop and abandon superseded work before fresh Start', () {
+      final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
+      final restartBlock = _extractFunctionBlock(source, 'TaskEither<String, Unit> restart(');
+      expect(restartBlock, isNotEmpty);
+
+      final desktopBranch = restartBlock.indexOf('if (Platform.isMacOS || Platform.isWindows) {');
+      final nativeStop = restartBlock.indexOf('await stop(forcePlatformCleanup: true).run();', desktopBranch);
+      final staleCheck = restartBlock.indexOf('if (isCurrent?.call() == false)', nativeStop);
+      final cleanupCheck = restartBlock.indexOf('if (cleanup.isLeft()) return cleanup;', staleCheck);
+      final start = restartBlock.indexOf('return (await start(', cleanupCheck);
+      final currentCallback = restartBlock.indexOf('isCurrent: isCurrent,', start);
+
+      expect(desktopBranch, isNonNegative);
+      expect(nativeStop, greaterThan(desktopBranch));
+      expect(staleCheck, greaterThan(nativeStop));
+      expect(cleanupCheck, greaterThan(staleCheck));
+      expect(start, greaterThan(cleanupCheck));
+      expect(currentCallback, greaterThan(start));
+      expect(restartBlock, contains('failure.isCancellation ? coreOperationCancelledMessage : failure.toString()'));
+    });
+
     test('restart settles restart transport shutdown by waiting for runtime start before success', () {
       final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
       final restartBlock = _extractFunctionBlock(source, 'TaskEither<String, Unit> restart(');
       expect(restartBlock, isNotEmpty);
 
+      final nativeRecoveryPath = restartBlock.indexOf('isIncompleteCoreStopError(e)');
+      final nativeRecovery = restartBlock.indexOf('await core.recoverFlutterRestart(restartToken)', nativeRecoveryPath);
+      final nativeSuccessSignal = restartBlock.indexOf(
+        'coreRestartSignalProvider.notifier).restart();',
+        nativeRecovery,
+      );
+      final nativeSuccessReturn = restartBlock.indexOf('return right(unit);', nativeSuccessSignal);
+      final nativeFailureCancellation = restartBlock.indexOf(
+        'return left(coreOperationCancelledMessage);',
+        nativeSuccessReturn,
+      );
       final shutdownPath = restartBlock.indexOf('_isExpectedRestartTransportShutdown(e)');
-      final waitForRestarted = restartBlock.indexOf('await _waitForRestartedBackgroundCore()');
-      final successRestartSignal = restartBlock.indexOf('coreRestartSignalProvider.notifier).restart();');
-      final transportFailureState = restartBlock.indexOf('background core did not settle after restart');
+      final waitForShutdownRestart = restartBlock.indexOf('await _waitForRestartedBackgroundCore()', shutdownPath);
+      final shutdownSuccessSignal = restartBlock.indexOf(
+        'coreRestartSignalProvider.notifier).restart();',
+        waitForShutdownRestart,
+      );
+      final transportFailureState = restartBlock.indexOf(
+        'background core did not settle after restart',
+        waitForShutdownRestart,
+      );
+      final ordinaryRuntimeWait = restartBlock.indexOf('final restarted = await _waitForRestartedBackgroundCore();');
+      final successRestartSignal = restartBlock.indexOf(
+        'coreRestartSignalProvider.notifier).restart();',
+        ordinaryRuntimeWait,
+      );
       final startFailureState = restartBlock.indexOf('background core did not start after restart');
       final timeoutWait = restartBlock.indexOf('connection timed out while restarting core');
 
+      expect(nativeRecoveryPath, isNonNegative);
+      expect(nativeRecovery, greaterThan(nativeRecoveryPath));
+      expect(nativeSuccessSignal, greaterThan(nativeRecovery));
+      expect(nativeSuccessReturn, greaterThan(nativeSuccessSignal));
+      expect(nativeFailureCancellation, greaterThan(nativeSuccessReturn));
+      expect(
+        restartBlock.substring(nativeRecoveryPath, shutdownPath),
+        contains('return left(coreOperationCancelledMessage);'),
+        reason:
+            'native recovery failure or a superseding Stop must return cancellation without Flutter terminal cleanup',
+      );
       expect(shutdownPath, isNonNegative);
-      expect(waitForRestarted, isNonNegative);
-      expect(shutdownPath, lessThan(waitForRestarted));
+      expect(waitForShutdownRestart, greaterThan(shutdownPath));
+      expect(shutdownSuccessSignal, greaterThan(waitForShutdownRestart));
+      expect(transportFailureState, greaterThan(waitForShutdownRestart));
+      expect(
+        restartBlock.indexOf(
+          'if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);',
+          waitForShutdownRestart,
+        ),
+        greaterThan(waitForShutdownRestart),
+      );
+
+      expect(ordinaryRuntimeWait, greaterThan(shutdownPath));
       expect(successRestartSignal, isNonNegative);
-      expect(transportFailureState, isNonNegative);
+      expect(successRestartSignal, greaterThan(ordinaryRuntimeWait));
       expect(startFailureState, isNonNegative);
       expect(timeoutWait, isNonNegative);
-      expect(successRestartSignal, greaterThan(waitForRestarted));
+      expect(startFailureState, greaterThan(ordinaryRuntimeWait));
     });
 
     test('restart settles by waiting for runtime-started background state', () {
@@ -1012,7 +1110,7 @@ void main() {
       expect(startBlock, contains('return _settleFailedStart('));
       expect(startBlock, isNot(contains('unawaited(stop().run())')));
 
-      final localPortStart = startBlock.indexOf('if (!await _waitForCoreLocalPortsRelease())');
+      final localPortStart = startBlock.indexOf('if (!Platform.isMacOS && !await _waitForCoreLocalPortsRelease())');
       final localPortStop = startBlock.indexOf(
         'await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();',
         localPortStart,
@@ -1022,21 +1120,41 @@ void main() {
       expect(localPortStop, isNonNegative);
       expect(localPortReturn, isNonNegative);
       expect(localPortStop, lessThan(localPortReturn));
-
-      final returnLeftLines = startBlock
-          .split('\n')
-          .where((line) => line.trimLeft().startsWith('return left('))
-          .toList();
       expect(
-        returnLeftLines.length,
-        equals(1),
-        reason: 'only local-port pre-start branch should return synchronously left after awaited forced cleanup',
+        startBlock,
+        contains('if (!Platform.isMacOS && !await _waitForCoreLocalPortsRelease())'),
+        reason: 'macOS must skip Dart TCP port probes while the native cleanup barrier is active',
+      );
+      final compactStartBlock = startBlock.replaceAll(RegExp(r'\s+'), '');
+      expect(
+        compactStartBlock,
+        contains(
+          'boolstartSuperseded()=>isCurrent?.call()==false||(Platform.isMacOS&&core.backgroundLifecycleGeneration!=backgroundGeneration);',
+        ),
+        reason: 'start results must be rejected after the caller intent or macOS lifecycle becomes stale',
+      );
+      expect(
+        compactStartBlock,
+        contains('if(startSuperseded())returnleft(constConnectionFailure.unexpected(coreOperationCancelledMessage));'),
+      );
+
+      final stopOnceBlock = _extractFunctionBlock(source, 'Future<Either<String, Unit>> _stopOnce() async {');
+      final cancelMacosStart = stopOnceBlock.indexOf('if (Platform.isMacOS) unawaited(_macosStartCall?.cancel());');
+      final platformStop = stopOnceBlock.indexOf('final platformStopped = await core.stop()');
+      expect(cancelMacosStart, isNonNegative);
+      expect(platformStop, isNonNegative);
+      expect(
+        cancelMacosStart,
+        lessThan(platformStop),
+        reason: 'Stop owns stale macOS Start RPC cancellation before awaiting authoritative platform cleanup',
       );
 
       final settleBlock = _extractFunctionBlock(source, 'Future<Either<ConnectionFailure, Unit>> _settleFailedStart(');
       expect(settleBlock, isNotEmpty);
 
-      final cleanupStop = settleBlock.indexOf('await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run()');
+      final cleanupStop = settleBlock.indexOf(
+        'await stop(forcePlatformCleanup: PlatformUtils.isAndroid || Platform.isMacOS).run()',
+      );
       final terminalReturn = settleBlock.indexOf('return left(failure);');
 
       expect(cleanupStop, isNonNegative);
@@ -1056,7 +1174,7 @@ void main() {
       final attachedReturnIdx = startBlock.indexOf('return right(unit);', attachedBranchIdx);
       final portReleaseIdx = startBlock.indexOf('await _waitForCoreLocalPortsRelease()');
       final forcedStopIdx = startBlock.indexOf('await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();');
-      final bgStartIdx = startBlock.indexOf('final res = await core.bgClient.start(');
+      final bgStartIdx = startBlock.indexOf('core.bgClient.start(');
 
       expect(setupResultIdx, isNonNegative);
       expect(
@@ -1080,7 +1198,7 @@ void main() {
       final attachedBranch = startBlock.substring(attachedBranchIdx, attachedReturnIdx);
       expect(attachedBranch, isNot(contains('await _waitForCoreLocalPortsRelease()')));
       expect(attachedBranch, isNot(contains('await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();')));
-      expect(attachedBranch, isNot(contains('final res = await core.bgClient.start(')));
+      expect(attachedBranch, isNot(contains('core.bgClient.start(')));
       expect(
         startBlock,
         isNot(contains('if (background != const CoreStatus.started())')),
@@ -1094,22 +1212,26 @@ void main() {
       );
     });
 
-    test('fresh-start path still performs pre-start port quiescence before bgClient.start', () {
+    test('fresh-start port probes are skipped on macOS and retained for other platforms', () {
       final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
       final startBlock = _extractFunctionBlock(source, 'TaskEither<ConnectionFailure, Unit> start(');
       expect(startBlock, isNotEmpty);
 
-      final portReleaseStart = startBlock.indexOf('if (!await _waitForCoreLocalPortsRelease())');
-      final portReleaseRetry = startBlock.indexOf('if (!await _waitForCoreLocalPortsRelease())', portReleaseStart + 1);
+      const portReleaseGate = 'if (!Platform.isMacOS && !await _waitForCoreLocalPortsRelease())';
+      const portReleaseRetryCondition = 'if (!await _waitForCoreLocalPortsRelease())';
+      final portReleaseStart = startBlock.indexOf(portReleaseGate);
+      final portReleaseRetry = startBlock.indexOf(portReleaseRetryCondition, portReleaseStart + portReleaseGate.length);
       final forcedStop = startBlock.indexOf('await stop(forcePlatformCleanup: PlatformUtils.isAndroid).run();');
-      final bgStart = startBlock.indexOf('final res = await core.bgClient.start(');
+      final bgStart = startBlock.indexOf('core.bgClient.start(');
 
       expect(portReleaseStart, isNonNegative);
+      expect(startBlock, contains('if (!Platform.isMacOS && !await _waitForCoreLocalPortsRelease())'));
       expect(forcedStop, isNonNegative);
       expect(bgStart, isNonNegative);
       expect(portReleaseStart, lessThan(forcedStop));
-      expect(forcedStop, lessThan(bgStart));
       expect(portReleaseRetry, isNonNegative, reason: 'busy-port retry branch should remain for fresh starts');
+      expect(forcedStop, lessThan(portReleaseRetry));
+      expect(portReleaseRetry, lessThan(bgStart));
     });
   });
 

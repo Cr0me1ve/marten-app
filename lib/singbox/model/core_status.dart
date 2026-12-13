@@ -81,6 +81,8 @@ sealed class CoreStatus with _$CoreStatus {
 
         CoreAlert.requestVPNPermission => ConnectionFailure.missingVpnPermission(message),
 
+        CoreAlert.vpnComponentUnavailable => ConnectionFailure.unexpected(MacosVpnComponentUnavailable(message)),
+
         CoreAlert.vpnRevoked => null,
 
         CoreAlert.startCommandServer ||
@@ -99,6 +101,7 @@ sealed class CoreStatus with _$CoreStatus {
 
 enum CoreAlert {
   requestVPNPermission,
+  vpnComponentUnavailable,
   requestNotificationPermission,
   emptyConfiguration,
   startCommandServer,

@@ -79,6 +79,30 @@ class EnergyDecodeJobTest {
     }
 
     @Test
+    fun `transient decode failures stop after the retry bound and release the exact slot`() {
+        val directory = Files.createTempDirectory("marten-energy-job-").toFile()
+        try {
+            val marker = File(directory, "core-3.job").apply { writeText("closed generation") }
+            val raw = File(directory, "core-3-cpu.raw").apply { writeText("raw profile") }
+            var decodes = 0
+            val losses = mutableListOf<String>()
+
+            val result = runClosedEnergyJob(marker, listOf(raw), { losses += it }) {
+                decodes++
+                throw IOException("transient read failure")
+            }
+
+            assertFalse(result)
+            assertEquals("transient I/O receives exactly three bounded attempts", 3, decodes)
+            assertEquals("retry exhaustion is recorded as an I/O loss", listOf("capture_io"), losses)
+            assertFalse("failed slot marker must not remain pinned", marker.exists())
+            assertFalse("raw input is released after terminal decode failure", raw.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `replacement marker keeps the successor slot and raw input intact`() {
         val directory = Files.createTempDirectory("marten-energy-job-").toFile()
         try {

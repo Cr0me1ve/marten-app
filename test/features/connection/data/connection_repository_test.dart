@@ -69,7 +69,10 @@ void main() {
       expect(featuresGenerationSaved, lessThan(livenessGenerationSaved));
 
       expect(matcher, contains('selectedOutboundUsesTurncoat(prepared, selectedTag)'));
-      expect(matcher, contains('singbox.matchesActiveConfigGeneration(preparedFile.path)'));
+      expect(matcher, contains('singbox.matchesActiveConfigGeneration('));
+      expect(matcher, contains('selectedTag: selectedTag'));
+      expect(matcher, contains('optionsJson: desiredOptions.format()'));
+      expect(matcher, contains('fullOptionsOverrided(profile.profileOverride)'));
       expect(matcher, contains('await preparedFile.delete()'));
       expect(matcher, contains('return matches && !_isConnectionStale(generation) ? route : null;'));
     });
@@ -242,7 +245,6 @@ void main() {
           },
           latestChallenge: () => challenge,
           isCancelled: () => false,
-          overallTimeout: const Duration(seconds: 84),
           now: clock.now,
         ).then((value) => verified = value);
 
@@ -826,7 +828,7 @@ void main() {
       expect(RegExp(r'pending:\s*_nativePlatformRecoveryRouteGatePending').hasMatch(platformStream), isTrue);
     });
 
-    test('iOS recovery keeps the route gate closed while a fresh startup verification is pending', () {
+    test('iOS and Windows recovery keep the route gate closed during managed startup verification', () {
       final restarting = nativeRecoveryRouteGateTransition(
         previous: const CoreStatus.started(),
         current: const CoreStatus.starting(),
@@ -849,7 +851,12 @@ void main() {
       final coreStatus = coreStatusStart < 0 || platformBranch < 0
           ? ''
           : source.substring(coreStatusStart, platformBranch);
-      expect(coreStatus, contains('startupVerificationInProgress: Platform.isIOS && _connectionOperationInProgress'));
+      expect(
+        coreStatus,
+        contains(
+          'startupVerificationInProgress: (Platform.isIOS || Platform.isWindows) && _connectionOperationInProgress',
+        ),
+      );
     });
 
     test('native recovery preserves the legacy gate reopening when no startup verification is active', () {
@@ -880,26 +887,34 @@ void main() {
   });
 
   group('android route gate', () {
-    test('platform service is authoritative for every Android connection status', () {
-      expect(connectionStatusFromAndroidPlatform(const CoreStatus.starting()), const Connecting());
-      expect(connectionStatusFromAndroidPlatform(const CoreStatus.started()), const Connected());
-      expect(connectionStatusFromAndroidPlatform(const CoreStatus.stopping()), const Disconnecting());
-      expect(
-        connectionStatusFromAndroidPlatform(
-          const CoreStatus.stopped(alert: CoreAlert.startFailed, message: 'route failed'),
-        ),
-        isA<Disconnected>(),
-      );
-    });
+    final lifecycleCases = <({String name, CoreStatus status, ConnectionStatus visible, bool? reset})>[
+      (name: 'Starting', status: const CoreStatus.starting(), visible: const Connecting(), reset: false),
+      (name: 'Started', status: const CoreStatus.started(), visible: const Connected(), reset: null),
+      (name: 'Stopping', status: const CoreStatus.stopping(), visible: const Disconnecting(), reset: false),
+      (name: 'Stopped', status: const CoreStatus.stopped(), visible: const Disconnected(), reset: false),
+    ];
+    for (final scenario in lifecycleCases) {
+      test('${scenario.name} keeps native authority and never invents route admission', () {
+        expect(connectionStatusFromAndroidPlatform(scenario.status), scenario.visible);
+        expect(androidRouteGateReset(scenario.status), scenario.reset);
+        for (final routeReady in [false, true]) {
+          final expected = scenario.status is CoreStarted && !routeReady ? const Connecting() : scenario.visible;
+          expect(
+            connectionStatusFromCore(scenario.status, routeReady),
+            expected,
+            reason: 'runtime status alone cannot prove a route',
+          );
+        }
+      });
+    }
 
-    test('Starting/Stopping/Stopped close the route gate', () {
-      for (final status in [const CoreStatus.starting(), const CoreStatus.stopping(), const CoreStatus.stopped()]) {
-        expect(androidRouteGateReset(status), isFalse);
+    test('platform terminal alert survives both route-gate states', () {
+      const stopped = CoreStatus.stopped(alert: CoreAlert.startFailed, message: 'route failed');
+      final expected = Disconnected(stopped.getCoreAlert());
+      expect(connectionStatusFromAndroidPlatform(stopped), expected);
+      for (final routeReady in [false, true]) {
+        expect(connectionStatusFromCore(stopped, routeReady), expected);
       }
-    });
-
-    test('Started never opens the route gate by itself', () {
-      expect(androidRouteGateReset(const CoreStatus.started()), isNull);
     });
 
     test('route-gated Starting and Started remain separate raw lifecycle events', () {
@@ -1015,10 +1030,13 @@ void main() {
       final configured = configuredStart < 0 || configuredEnd < 0
           ? ''
           : source.substring(configuredStart, configuredEnd);
-      final preparedStart = source.indexOf(
-        'Future<({String? tag, bool usesTurncoat, StartupEndpointProbe? startupEndpoint})> _prepareSelectedOutboundAttempt(',
-      );
-      final preparedEnd = source.indexOf('\n  void _armTurncoatFeatures', preparedStart);
+      final preparedSignatureStart = source.indexOf('Future<({String config, String? tag');
+      final preparedStart = preparedSignatureStart < 0
+          ? -1
+          : source.indexOf('_prepareSelectedOutboundAttempt(', preparedSignatureStart);
+      final preparedEnd = preparedStart < 0
+          ? -1
+          : source.indexOf('\n  Future<SelectedConnectionPlan> _resolveSelectedPlan', preparedStart);
       final prepared = preparedStart < 0 || preparedEnd < 0 ? '' : source.substring(preparedStart, preparedEnd);
 
       expect(configured, isNotEmpty);
@@ -1026,7 +1044,7 @@ void main() {
       final reserve = configured.indexOf('singbox.beginManualBackgroundLifecycle();');
       final reset = configured.indexOf('_resetTurncoatFeatures();');
       final arm = configured.indexOf('_armTurncoatFeatures(');
-      final action = configured.indexOf('final result = await action(');
+      final action = configured.indexOf('final start = retry');
       expect(reserve, isNonNegative);
       expect(reset, greaterThan(reserve));
       expect(arm, greaterThan(reset));
@@ -1036,6 +1054,68 @@ void main() {
         isNot(contains('_armTurncoatFeatures(')),
         reason: 'config preparation must not arm a new route while the previous lifecycle can still emit events',
       );
+    });
+
+    test('Windows retries a protected route once only after failed verification and successful cleanup', () {
+      final source = File('lib/features/connection/data/connection_repository.dart').readAsStringSync();
+      final configuredStart = source.indexOf('TaskEither<ConnectionFailure, Unit> _withPreparedConfig(');
+      final configuredEnd = source.indexOf(
+        '\n  TaskEither<ConnectionFailure, Unit> _unlessConnectionStale',
+        configuredStart,
+      );
+      final configured = configuredStart < 0 || configuredEnd < 0
+          ? ''
+          : source.substring(configuredStart, configuredEnd);
+      int after(String marker, int index) => index < 0 ? -1 : configured.indexOf(marker, index);
+
+      final preparedFile = configured.indexOf(
+        'final actionConfigFile = await decFile.writeAsString(prepared, flush: true);',
+      );
+      final retryLoop = configured.indexOf('for (var retry = false; ; retry = true)');
+      final retryStart = after('final start = retry', retryLoop);
+      final retryPath = after('singbox.start(', retryStart);
+      final retryFilePath = after('actionConfigFile.path,', retryPath);
+      final initialAction = after(': action(actionConfigFile.path, displayName);', retryFilePath);
+
+      final verificationFailure = after('routeVerificationFailed = true;', retryLoop);
+      final failedRouteCleanup = after(
+        'final cleanupFailure = await _stopFailedStartupRoute(startupRoute);',
+        retryLoop,
+      );
+      final staleAfterCleanup = after('if (_isConnectionStale(generation)) {', failedRouteCleanup);
+      final cleanupFailureGate = after('if (cleanupFailure != null) throw cleanupFailure;', staleAfterCleanup);
+      final retryEligibility = after('if (!retryWindowsRoute ||', cleanupFailureGate);
+      final retryLog = after(
+        "loggy.info('retrying the prepared Windows route after failed connectivity verification');",
+        retryEligibility,
+      );
+      final retryDelay = after('await Future<void>.delayed(const Duration(seconds: 2));', retryLog);
+      final staleBeforeRetry = after('if (_isConnectionStale(generation)) return unit;', retryDelay);
+
+      expect(preparedFile, isNonNegative);
+      expect(retryLoop, greaterThan(preparedFile));
+      expect(retryStart, greaterThan(retryLoop));
+      expect(retryPath, greaterThan(retryStart));
+      expect(retryFilePath, greaterThan(retryPath));
+      expect(initialAction, greaterThan(retryFilePath));
+      expect(verificationFailure, greaterThan(retryLoop));
+      expect(failedRouteCleanup, greaterThan(verificationFailure));
+      expect(staleAfterCleanup, greaterThan(failedRouteCleanup));
+      expect(cleanupFailureGate, greaterThan(staleAfterCleanup));
+      expect(retryEligibility, greaterThan(cleanupFailureGate));
+      expect(retryLog, greaterThan(retryEligibility));
+      expect(retryDelay, greaterThan(retryLog));
+      expect(staleBeforeRetry, greaterThan(retryDelay));
+      expect(configured, contains('!retryWindowsRoute ||'));
+      expect(configured, contains('!Platform.isWindows ||'));
+      expect(configured, contains('retry ||'));
+      expect(configured, contains('!routeVerificationFailed ||'));
+      expect(
+        configured,
+        contains('needsWindowsProtection && (!windowsVpnProtection.refresh() || !windowsVpnProtection.isArmed)'),
+      );
+      expect(source, contains('retryWindowsRoute: desktopStartupRoute != null'));
+      expect(configured, contains('isCurrent: () => !_isConnectionStale(generation)'));
     });
 
     test('legacy startupRouteReady primitive is false on Android while presentation stays platform-authoritative', () {
@@ -1163,11 +1243,35 @@ void main() {
       final connect = connectStart < 0 || connectEnd < 0 ? '' : source.substring(connectStart, connectEnd);
 
       expect(connect, isNotEmpty);
+      final nativeRestartBranch = connect.indexOf('if (singbox.nativeRestartCompleted)');
+      final nativeRouteReady = connect.indexOf('_setStartupRouteReady(true)', nativeRestartBranch);
+      final nativeReturn = connect.indexOf('return value;', nativeRouteReady);
       final platformAccepted = connect.indexOf('await singbox.notifyBackgroundStarted()');
-      final routeGateOpen = connect.indexOf('_setStartupRouteReady(true)');
+      final routeGateOpen = connect.indexOf('_setStartupRouteReady(true)', platformAccepted);
+      final ordinaryStartSettle = connect.indexOf('await _waitForCoreStarted()', nativeReturn);
+      final ordinaryOutboundSelection = connect.indexOf(
+        'await _selectPreparedOutbound(selected.tag!)',
+        ordinaryStartSettle,
+      );
+      final ordinaryRouteProof = connect.indexOf('final routeVerified =', ordinaryOutboundSelection);
+
+      expect(nativeRestartBranch, isNonNegative);
+      expect(nativeRestartBranch, lessThan(nativeRouteReady));
+      expect(nativeRouteReady, lessThan(nativeReturn));
+      expect(nativeReturn, lessThan(platformAccepted));
+      expect(
+        connect.substring(nativeRestartBranch, nativeReturn),
+        contains('singbox.nativeRestartCompleted'),
+        reason: 'native recovery already selected the immutable config and completed the route proof',
+      );
+      expect(ordinaryStartSettle, isNonNegative);
+      expect(ordinaryOutboundSelection, greaterThan(ordinaryStartSettle));
+      expect(ordinaryRouteProof, greaterThan(ordinaryOutboundSelection));
+      expect(ordinaryRouteProof, lessThan(platformAccepted));
       expect(platformAccepted, isNonNegative);
       expect(routeGateOpen, greaterThan(platformAccepted));
       expect(connect, contains('Android VPN data plane did not become ready'));
+      expect(connect.indexOf('if (!platformAccepted)', platformAccepted), greaterThan(platformAccepted));
     });
 
     test('accepts a healthy selected route watchdog result', () {
@@ -1300,16 +1404,16 @@ void main() {
       );
     });
 
-    test('iOS requests HTTPS startup verification at the connection call site', () {
+    test('iOS, Windows, and macOS request HTTPS startup verification at the connection call site', () {
       final source = File('lib/features/connection/data/connection_repository.dart').readAsStringSync();
-      final verificationCall = source.indexOf('startupRouteVerificationFor(');
-      final verificationEnd = source.indexOf('\n              );', verificationCall);
+      final verificationCall = source.indexOf('final verification = startupRouteVerificationFor(');
+      final verificationEnd = verificationCall < 0 ? -1 : source.indexOf(');', verificationCall);
       final call = verificationCall < 0 || verificationEnd < 0
           ? ''
-          : source.substring(verificationCall, verificationEnd);
+          : source.substring(verificationCall, verificationEnd + 2);
 
       expect(call, isNotEmpty);
-      expect(call, contains('requireHttpsProof: Platform.isIOS'));
+      expect(call, contains('requireHttpsProof: Platform.isIOS || Platform.isWindows || Platform.isMacOS'));
     });
 
     test('rejects failed selected route watchdog results', () {
@@ -1493,7 +1597,7 @@ void main() {
       expect(shouldRunFinalStopAfterInterrupt(previousOperationInProgress: true), isTrue);
     });
 
-    test('Android and iOS disconnect paths force platform cleanup when stopping core service', () {
+    test('Android, iOS, macOS, and Windows disconnect paths force platform cleanup when stopping core service', () {
       final source = File('lib/features/connection/data/connection_repository.dart').readAsStringSync();
       final stopCurrentStart = source.indexOf('Future<Either<ConnectionFailure, Unit>> _stopConnectionNow() {');
       final stopCurrentEnd = source.indexOf('\n  void _resetStaleConnectionFeatures() {', stopCurrentStart);
@@ -1501,11 +1605,14 @@ void main() {
       expect(stopCurrentEnd, greaterThan(stopCurrentStart));
       final stopCurrent = source.substring(stopCurrentStart, stopCurrentEnd);
       final compactStopCurrent = stopCurrent.replaceAll(RegExp(r'\s+'), '');
+      final compactStopWithoutTrailingCommas = compactStopCurrent.replaceAll(',', '');
 
       expect(
-        compactStopCurrent,
-        contains('returnsingbox.stop(forcePlatformCleanup:PlatformUtils.isAndroid||PlatformUtils.isIOS)'),
-        reason: 'Android rejected starts and iOS pending VPN consent both require authoritative platform cleanup',
+        compactStopWithoutTrailingCommas,
+        contains(
+          'returnsingbox.stop(forcePlatformCleanup:PlatformUtils.isAndroid||PlatformUtils.isIOS||Platform.isMacOS||Platform.isWindows)',
+        ),
+        reason: 'Android, iOS, macOS, and Windows require authoritative platform cleanup on disconnect',
       );
       expect(compactStopCurrent, isNot(contains('returnsingbox.stop().')));
     });
@@ -1547,12 +1654,14 @@ void main() {
     'prepared Android start carries its exact epoch and suppresses failure only for affirmative native Stop ownership',
     () {
       final source = File('lib/features/connection/data/connection_repository.dart').readAsStringSync();
-      final connectStart = source.indexOf('TaskEither<ConnectionFailure, Unit> connect(');
+      final implementationStart = source.indexOf('class ConnectionRepositoryImpl');
+      final connectStart = source.indexOf('TaskEither<ConnectionFailure, Unit> connect(', implementationStart);
       final connectEnd = source.indexOf(
         '\n  TaskEither<ConnectionFailure, Unit> _serializedConnectionTask',
         connectStart,
       );
       final connect = source.substring(connectStart, connectEnd);
+      final compactConnect = connect.replaceAll(RegExp(r'\s+'), '');
       final preparedStart = source.indexOf('TaskEither<ConnectionFailure, Unit> _withPreparedConfig(');
       final preparedEnd = source.indexOf(
         '\n  TaskEither<ConnectionFailure, Unit> _unlessConnectionStale',
@@ -1565,8 +1674,10 @@ void main() {
 
       expect(connect, contains('androidVpnStartEpoch: androidVpnStartEpoch'));
       expect(
-        connect,
-        contains('singbox.start(path, displayName, disableMemoryLimit, androidVpnStartEpoch: androidVpnStartEpoch)'),
+        compactConnect,
+        contains(
+          'singbox.start(path,displayName,disableMemoryLimit,androidVpnStartEpoch:androidVpnStartEpoch,isCurrent:Platform.isWindows?()=>!_isConnectionStale(generation):null,',
+        ),
       );
       expect(markerHelper, contains('wasVpnUserSessionExplicitlyStopped(androidVpnStartEpoch)'));
       expect(markerHelper, contains('return explicitlyStopped == true;'));
@@ -1720,24 +1831,33 @@ void main() {
     final reconnect = source.substring(reconnectStart, reconnectEnd);
     final prepared = source.substring(preparedStart, preparedEnd);
 
-    final applyOptions = reconnect.indexOf('applyConfigOption(activeProfile)');
-    final withPrepared = reconnect.indexOf('_withPreparedConfig(', applyOptions);
-    final restart = reconnect.indexOf('singbox.restart(path, displayName, disableMemoryLimit)', withPrepared);
+    final compactReconnect = reconnect.replaceAll(RegExp(r'\s+'), '');
+    final applyOptions = compactReconnect.indexOf('applyConfigOption(activeProfile)');
+    final withPrepared = compactReconnect.indexOf('_withPreparedConfig(', applyOptions);
+    final restartCalls = RegExp(r'singbox\.restart\(').allMatches(compactReconnect).toList();
+    final restart = compactReconnect.indexOf('singbox.restart(', withPrepared);
+    final staleGuard = compactReconnect.indexOf('isCurrent:()=>!_isConnectionStale(generation)', restart);
     expect(applyOptions, isNonNegative);
     expect(withPrepared, greaterThan(applyOptions));
+    expect(restartCalls, hasLength(1), reason: 'profile reconnect must use exactly one atomic restart');
     expect(restart, greaterThan(withPrepared));
     expect(
-      reconnect,
+      staleGuard,
+      greaterThan(restart),
+      reason: 'restart must stop publishing or applying results after this connection generation is superseded',
+    );
+    expect(
+      compactReconnect,
       isNot(contains('Platform.isAndroid')),
       reason: 'Android and non-Android profile reloads must share the same atomic restart path',
     );
     expect(
-      reconnect,
+      compactReconnect,
       isNot(contains('singbox.stop(')),
       reason: 'profile reload must not retire the Android service-owned full-route TUN',
     );
-    expect(reconnect, isNot(contains('singbox.start(')));
-    expect(reconnect, isNot(contains('reconnectCoreForPlatform')));
+    expect(compactReconnect, isNot(contains('singbox.start(')));
+    expect(compactReconnect, isNot(contains('reconnectCoreForPlatform')));
 
     final lifecycleMark = prepared.indexOf('singbox.beginManualBackgroundLifecycle();');
     final clearRouteProof = prepared.indexOf('_setStartupRouteReady(false);', lifecycleMark);

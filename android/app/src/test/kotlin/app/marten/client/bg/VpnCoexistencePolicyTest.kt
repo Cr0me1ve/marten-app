@@ -1,388 +1,202 @@
 package app.marten.client.bg
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VpnCoexistencePolicyTest {
     @Test
-    fun `should reject non-explicit vpn generation when asymmetry policy blocks takeover`() {
-        assertFalse(
-            "Non-VPN mode always allows new generation",
-            shouldRejectNewVpnGeneration(
-                vpnMode = false,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = false,
-                anyVpnNetworkActive = false,
-                externalVpnNetworkActive = false,
-            ),
+    fun `new generation admission preserves explicit transfer and blocks unsafe automatic takeover`() {
+        val cases = listOf(
+            AdmissionCase("proxy mode is not constrained by VPN slot", false, false, false, false, false, false, false),
+            AdmissionCase("owned VPN generation continues while visibility is unknown", true, false, true, false, true, false, false),
+            AdmissionCase("foreign active VPN wins over unknown owner", true, false, false, true, false, true, true),
+            AdmissionCase("automatic startup fails closed when ownership is unknown", true, false, false, false, false, false, true),
+            AdmissionCase("any known VPN blocks an unowned generation", true, false, false, true, true, false, true),
+            AdmissionCase("current owned descriptor survives its own VPN snapshot", true, false, true, true, true, false, false),
+            AdmissionCase("foreign VPN still wins while Marten ownership is visible", true, false, true, true, false, true, true),
+            AdmissionCase("explicit user transfer can replace an active foreign VPN", true, true, false, true, true, true, false),
+            AdmissionCase("explicit user transfer can resolve an unknown slot", true, true, false, false, false, false, false),
         )
 
-        assertFalse(
-            "Current owned generation may continue while other networks are present",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = true,
-                vpnNetworkVisibilityKnown = false,
-                anyVpnNetworkActive = true,
-                externalVpnNetworkActive = false,
-            ),
-        )
-
-        assertTrue(
-            "Automatic unknown ownership with an active foreign VPN stays blocked",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = true,
-                anyVpnNetworkActive = false,
-                externalVpnNetworkActive = true,
-            ),
-        )
-
-        assertTrue(
-            "Automatic unknown VPN ownership stays blocked",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = false,
-                anyVpnNetworkActive = false,
-                externalVpnNetworkActive = false,
-            ),
-        )
-
-        assertTrue(
-            "Any active known VPN blocks non-owned generation",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = true,
-                anyVpnNetworkActive = true,
-                externalVpnNetworkActive = false,
-            ),
-        )
-
-        assertFalse(
-            "Known owned descriptor continues without triggering fail-closed",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = true,
-                vpnNetworkVisibilityKnown = true,
-                anyVpnNetworkActive = true,
-                externalVpnNetworkActive = false,
-            ),
-        )
-
-        assertTrue(
-            "Own-generation continuation should not be blocked by external activity",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = false,
-                currentGenerationOwnsVpn = true,
-                vpnNetworkVisibilityKnown = true,
-                anyVpnNetworkActive = false,
-                externalVpnNetworkActive = true,
-            ),
-        )
-
-        assertFalse(
-            "Explicit user start must bypass normal ownership rejection",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = true,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = true,
-                anyVpnNetworkActive = true,
-                externalVpnNetworkActive = true,
-            ),
-        )
-
-        assertFalse(
-            "Explicit user start must bypass unknown ownership checks too",
-            shouldRejectNewVpnGeneration(
-                vpnMode = true,
-                explicitUserStart = true,
-                currentGenerationOwnsVpn = false,
-                vpnNetworkVisibilityKnown = false,
-                anyVpnNetworkActive = false,
-                externalVpnNetworkActive = false,
-            ),
-        )
-    }
-
-    @Test
-    fun `should retire platform vpn only after completed safe marten core stop`() {
-        assertFalse(
-            "Missing coreStopped is always unsafe",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = false,
-                vpnService = true,
-                vpnOwnershipRevoked = false,
-                externalVpnActive = false,
-            ),
-        )
-
-        assertFalse(
-            "Missing active VPN service is unsafe",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = true,
-                vpnService = false,
-                vpnOwnershipRevoked = false,
-                externalVpnActive = false,
-            ),
-        )
-
-        assertFalse(
-            "Revoked ownership is treated as unsafe even with core stopped",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = true,
-                vpnService = true,
-                vpnOwnershipRevoked = true,
-                externalVpnActive = false,
-            ),
-        )
-
-        assertFalse(
-            "External active VPN blocks Marten retirement",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = true,
-                vpnService = true,
-                vpnOwnershipRevoked = false,
-                externalVpnActive = true,
-            ),
-        )
-
-        assertTrue(
-            "Boundary acceptance requires exactly all expected safe guards",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = true,
-                vpnService = true,
-                vpnOwnershipRevoked = false,
-                externalVpnActive = false,
-            ),
-        )
-
-        assertFalse(
-            "Any one false flag is unsafe, including non-core stopped + revoked + external",
-            shouldRetirePlatformVpnAfterCoreStop(
-                coreStopped = false,
-                vpnService = true,
-                vpnOwnershipRevoked = true,
-                externalVpnActive = true,
-            ),
-        )
-    }
-
-    @Test
-    fun `Marten retirement network candidate policy is constrained to the marker VPN network`() {
-        fun assertCandidate(
-            vpnTransport: Boolean,
-            ownerVerificationRequired: Boolean,
-            ownerIsMarten: Boolean,
-            hasRetirementAddress: Boolean,
-            expected: Boolean,
-            reason: String,
-        ) {
+        cases.forEach { case ->
             assertEquals(
-                reason,
-                expected,
-                isMartenRetirementNetworkCandidate(
-                    vpnTransport = vpnTransport,
-                    ownerVerificationRequired = ownerVerificationRequired,
-                    ownerIsMarten = ownerIsMarten,
-                    hasRetirementAddress = hasRetirementAddress,
+                case.name,
+                case.expectedReject,
+                shouldRejectNewVpnGeneration(
+                    vpnMode = case.vpnMode,
+                    explicitUserStart = case.explicitStart,
+                    currentGenerationOwnsVpn = case.ownsVpn,
+                    vpnNetworkVisibilityKnown = case.visibilityKnown,
+                    anyVpnNetworkActive = case.anyVpnActive,
+                    externalVpnNetworkActive = case.externalVpnActive,
                 ),
             )
         }
-
-        // Marker address and VPN transport are mandatory.
-        assertCandidate(
-            false, false, false, false, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            false, false, false, true, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            false, false, true, false, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            false, true, false, false, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            false, true, true, false, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            false, true, true, true, false,
-            "non-VPN transport cannot be a retirement candidate",
-        )
-        assertCandidate(
-            true, false, false, false, false,
-            "missing retirement address blocks candidate classification",
-        )
-        assertCandidate(
-            true, false, true, false, false,
-            "missing retirement address blocks candidate classification",
-        )
-        assertCandidate(
-            true, true, false, false, false,
-            "missing retirement address blocks candidate classification",
-        )
-        assertCandidate(
-            true, true, true, false, false,
-            "missing retirement address blocks candidate classification",
-        )
-
-        // Android 12+ requires a known Marten owner, so an unavailable or foreign owner is rejected.
-        assertCandidate(
-            true, true, false, true, false,
-            "required owner verification must reject a foreign or unavailable owner",
-        )
-
-        // Android 12+ accepts only Marten's marker VPN; pre-S retains the address fallback.
-        assertCandidate(
-            true, true, true, true, true,
-            "verified Marten marker network must be accepted",
-        )
-        assertCandidate(
-            true, false, false, true, true,
-            "pre-S marker fallback permits unavailable owner UID",
-        )
-        assertCandidate(
-            true, false, true, true, true,
-            "pre-S marker fallback also permits Marten owner when reported",
-        )
     }
 
     @Test
-    fun `only explicit ownership transfer and exact same-generation overlap skip foreign-vpn yield`() {
-        assertFalse(
-            "explicit pre-establish VPN ownership transfer may continue despite foreign activity",
-            shouldYieldForExternalVpnOwnership(
-                externalVpnActive = true,
-                explicitUserStartPending = true,
-                vpnOwnershipWasEstablished = false,
-                explicitTakeoverOverlapAllowed = false,
-            ),
-        )
+    fun `framework VPN retires only after exact core stop without revoked or foreign ownership`() {
+        val cases = (0 until 16).map { bits ->
+            val coreStopped = (bits and 1) != 0
+            val vpnService = (bits and 2) != 0
+            val revoked = (bits and 4) != 0
+            val externalActive = (bits and 8) != 0
+            StopRetirementCase(
+                name = "coreStopped=$coreStopped vpnService=$vpnService revoked=$revoked external=$externalActive",
+                coreStopped = coreStopped,
+                vpnService = vpnService,
+                revoked = revoked,
+                externalActive = externalActive,
+                expected = coreStopped && vpnService && !revoked && !externalActive,
+            )
+        }
 
-        assertFalse(
-            "bounded explicit takeover overlap keeps the same Marten generation alive",
-            shouldYieldForExternalVpnOwnership(
-                externalVpnActive = true,
-                explicitUserStartPending = false,
-                vpnOwnershipWasEstablished = true,
-                explicitTakeoverOverlapAllowed = true,
-            ),
-        )
-
-        assertTrue(
-            "foreign VPN must force yield even if stale own activity is still visible",
-            shouldYieldForExternalVpnOwnership(
-                externalVpnActive = true,
-                explicitUserStartPending = false,
-                vpnOwnershipWasEstablished = true,
-                explicitTakeoverOverlapAllowed = false,
-            ),
-        )
-
-        assertTrue(
-            "foreign VPN with no explicit overlap must always force yield",
-            shouldYieldForExternalVpnOwnership(
-                externalVpnActive = true,
-                explicitUserStartPending = false,
-                vpnOwnershipWasEstablished = false,
-                explicitTakeoverOverlapAllowed = false,
-            ),
-        )
-
-        assertFalse(
-            "no foreign VPN must not force yield",
-            shouldYieldForExternalVpnOwnership(
-                externalVpnActive = false,
-                explicitUserStartPending = false,
-                vpnOwnershipWasEstablished = true,
-                explicitTakeoverOverlapAllowed = false,
-            ),
-        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                shouldRetirePlatformVpnAfterCoreStop(
+                    coreStopped = case.coreStopped,
+                    vpnService = case.vpnService,
+                    vpnOwnershipRevoked = case.revoked,
+                    externalVpnActive = case.externalActive,
+                ),
+            )
+        }
     }
 
     @Test
-    fun `explicit takeover overlap must be generation-bound and preexisting-foreign-only`() {
-        assertTrue(
-            "same-generation preexisting overlap is allowed",
-            isExplicitVpnTakeoverOverlapAllowed(
-                ownVpnActive = true,
-                currentGeneration = 12L,
-                takeoverGeneration = 12L,
-                nowElapsedRealtimeMs = 1_000L,
-                takeoverDeadlineElapsedRealtimeMs = 2_000L,
-                externalNetworkHandles = setOf(3L, 4L),
-                preexistingExternalNetworkHandles = setOf(4L, 3L),
-            ),
-        )
+    fun `retirement network must carry the marker and satisfy the platform owner rule`() {
+        val cases = (0 until 16).map { bits ->
+            val vpnTransport = (bits and 1) != 0
+            val ownerRequired = (bits and 2) != 0
+            val ownerIsMarten = (bits and 4) != 0
+            val markerAddress = (bits and 8) != 0
+            CandidateCase(
+                name = "vpn=$vpnTransport ownerRequired=$ownerRequired martenOwner=$ownerIsMarten marker=$markerAddress",
+                vpnTransport = vpnTransport,
+                ownerRequired = ownerRequired,
+                ownerIsMarten = ownerIsMarten,
+                markerAddress = markerAddress,
+                expected = vpnTransport && markerAddress && (!ownerRequired || ownerIsMarten),
+            )
+        }
 
-        assertFalse(
-            "wrong-generation overlap is not allowed",
-            isExplicitVpnTakeoverOverlapAllowed(
-                ownVpnActive = true,
-                currentGeneration = 12L,
-                takeoverGeneration = 13L,
-                nowElapsedRealtimeMs = 1_000L,
-                takeoverDeadlineElapsedRealtimeMs = 2_000L,
-                externalNetworkHandles = setOf(3L),
-                preexistingExternalNetworkHandles = setOf(3L),
-            ),
-        )
-
-        assertFalse(
-            "expired overlap is not allowed",
-            isExplicitVpnTakeoverOverlapAllowed(
-                ownVpnActive = true,
-                currentGeneration = 12L,
-                takeoverGeneration = 12L,
-                nowElapsedRealtimeMs = 3_000L,
-                takeoverDeadlineElapsedRealtimeMs = 2_000L,
-                externalNetworkHandles = setOf(3L),
-                preexistingExternalNetworkHandles = setOf(3L),
-            ),
-        )
-
-        assertFalse(
-            "new foreign Network handles beyond preexisting snapshot are not allowed",
-            isExplicitVpnTakeoverOverlapAllowed(
-                ownVpnActive = true,
-                currentGeneration = 12L,
-                takeoverGeneration = 12L,
-                nowElapsedRealtimeMs = 1_000L,
-                takeoverDeadlineElapsedRealtimeMs = 2_000L,
-                externalNetworkHandles = setOf(3L, 4L, 5L),
-                preexistingExternalNetworkHandles = setOf(3L, 4L),
-            ),
-        )
-
-        assertFalse(
-            "non-owned vpn can never use explicit overlap allowance",
-            isExplicitVpnTakeoverOverlapAllowed(
-                ownVpnActive = false,
-                currentGeneration = 12L,
-                takeoverGeneration = 12L,
-                nowElapsedRealtimeMs = 1_000L,
-                takeoverDeadlineElapsedRealtimeMs = 2_000L,
-                externalNetworkHandles = setOf(3L),
-                preexistingExternalNetworkHandles = setOf(3L),
-            ),
-        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                isMartenRetirementNetworkCandidate(
+                    vpnTransport = case.vpnTransport,
+                    ownerVerificationRequired = case.ownerRequired,
+                    ownerIsMarten = case.ownerIsMarten,
+                    hasRetirementAddress = case.markerAddress,
+                ),
+            )
+        }
     }
+
+    @Test
+    fun `foreign VPN yields unless this exact generation owns the transfer window`() {
+        val cases = listOf(
+            YieldCase("no foreign VPN never forces yield", false, false, false, false, false),
+            YieldCase("explicit pre-establish transfer may continue", true, true, false, false, false),
+            YieldCase("explicit overlap already accepted may continue", true, false, true, true, false),
+            YieldCase("stale ownership without overlap yields", true, false, true, false, true),
+            YieldCase("unowned automatic generation yields", true, false, false, false, true),
+            YieldCase("explicit request after own establish still needs the exact overlap", true, true, true, false, true),
+        )
+
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedYield,
+                shouldYieldForExternalVpnOwnership(
+                    externalVpnActive = case.externalActive,
+                    explicitUserStartPending = case.explicitPending,
+                    vpnOwnershipWasEstablished = case.ownVpnEstablished,
+                    explicitTakeoverOverlapAllowed = case.overlapAllowed,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `takeover overlap is limited to a live exact generation and its preexisting foreign networks`() {
+        val cases = listOf(
+            OverlapCase("same generation accepts only its captured foreign set", true, 12L, 12L, 1_000L, 2_000L, setOf(3L, 4L), setOf(4L, 3L), true),
+            OverlapCase("deadline boundary remains valid", true, 12L, 12L, 2_000L, 2_000L, setOf(3L), setOf(3L), true),
+            OverlapCase("wrong generation cannot borrow the allowance", true, 12L, 13L, 1_000L, 2_000L, setOf(3L), setOf(3L), false),
+            OverlapCase("expired overlap is rejected", true, 12L, 12L, 2_001L, 2_000L, setOf(3L), setOf(3L), false),
+            OverlapCase("new foreign network cannot join the captured set", true, 12L, 12L, 1_000L, 2_000L, setOf(3L, 4L, 5L), setOf(3L, 4L), false),
+            OverlapCase("empty foreign set is never an overlap", true, 12L, 12L, 1_000L, 2_000L, emptySet(), emptySet(), false),
+            OverlapCase("non-owned VPN cannot use another generation allowance", false, 12L, 12L, 1_000L, 2_000L, setOf(3L), setOf(3L), false),
+        )
+
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expectedAllowed,
+                isExplicitVpnTakeoverOverlapAllowed(
+                    ownVpnActive = case.ownVpnActive,
+                    currentGeneration = case.currentGeneration,
+                    takeoverGeneration = case.takeoverGeneration,
+                    nowElapsedRealtimeMs = case.nowMs,
+                    takeoverDeadlineElapsedRealtimeMs = case.deadlineMs,
+                    externalNetworkHandles = case.external,
+                    preexistingExternalNetworkHandles = case.preexistingExternal,
+                ),
+            )
+        }
+    }
+
+    private data class AdmissionCase(
+        val name: String,
+        val vpnMode: Boolean,
+        val explicitStart: Boolean,
+        val ownsVpn: Boolean,
+        val visibilityKnown: Boolean,
+        val anyVpnActive: Boolean,
+        val externalVpnActive: Boolean,
+        val expectedReject: Boolean,
+    )
+
+    private data class StopRetirementCase(
+        val name: String,
+        val coreStopped: Boolean,
+        val vpnService: Boolean,
+        val revoked: Boolean,
+        val externalActive: Boolean,
+        val expected: Boolean,
+    )
+
+    private data class CandidateCase(
+        val name: String,
+        val vpnTransport: Boolean,
+        val ownerRequired: Boolean,
+        val ownerIsMarten: Boolean,
+        val markerAddress: Boolean,
+        val expected: Boolean,
+    )
+
+    private data class YieldCase(
+        val name: String,
+        val externalActive: Boolean,
+        val explicitPending: Boolean,
+        val ownVpnEstablished: Boolean,
+        val overlapAllowed: Boolean,
+        val expectedYield: Boolean,
+    )
+
+    private data class OverlapCase(
+        val name: String,
+        val ownVpnActive: Boolean,
+        val currentGeneration: Long,
+        val takeoverGeneration: Long,
+        val nowMs: Long,
+        val deadlineMs: Long,
+        val external: Set<Long>,
+        val preexistingExternal: Set<Long>,
+        val expectedAllowed: Boolean,
+    )
 }

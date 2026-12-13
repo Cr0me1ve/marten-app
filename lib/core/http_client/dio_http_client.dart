@@ -7,7 +7,18 @@ import 'package:dio/io.dart';
 import 'package:dio_smart_retry/dio_smart_retry.dart';
 
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
+import 'package:marten/core/network/windows_vpn_protection.dart';
 import 'package:marten/utils/custom_loggers.dart';
+
+String httpClientRoutingMode({
+  required bool proxyOnly,
+  required bool protectedWindowsSession,
+  required bool proxyAvailable,
+}) => proxyOnly || protectedWindowsSession
+    ? 'proxy'
+    : proxyAvailable
+    ? 'both'
+    : 'direct';
 
 class DioHttpClient with InfraLogger {
   static const maxRedirects = 5;
@@ -47,7 +58,7 @@ class DioHttpClient with InfraLogger {
         createHttpClient: () {
           final client = HttpClient();
           client.findProxy = (url) {
-            if (mode == "proxy") {
+            if (mode == "proxy" || windowsVpnProtection.requiresProxy) {
               return "PROXY localhost:$port";
             } else if (mode == "direct") {
               return "DIRECT";
@@ -211,11 +222,15 @@ class DioHttpClient with InfraLogger {
 
   Future<Dio> _clientFor(bool proxyOnly, _RetirableNetworkOperation operation) async {
     _ensureConnectionPools();
-    final mode = proxyOnly
-        ? "proxy"
-        : await operation.isPortOpen("127.0.0.1", port, timeout: const Duration(seconds: 5))
-        ? "both"
-        : "direct";
+    final protectedWindowsSession = windowsVpnProtection.requiresProxy;
+    final mode = httpClientRoutingMode(
+      proxyOnly: proxyOnly,
+      protectedWindowsSession: protectedWindowsSession,
+      proxyAvailable:
+          !proxyOnly &&
+          !protectedWindowsSession &&
+          await operation.isPortOpen("127.0.0.1", port, timeout: const Duration(seconds: 5)),
+    );
     operation.throwIfRetired();
     final client = _dio[mode];
     if (client == null) {

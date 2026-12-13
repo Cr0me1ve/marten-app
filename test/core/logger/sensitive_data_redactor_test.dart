@@ -95,6 +95,79 @@ void main() {
       expect(redacted, '$timestamp $text');
     });
 
+    test('preserves recovery step tokens while redacting injected private values', () {
+      const source = '''
+MARTEN_CONNECTION_LIFECYCLE time_ms=1792872000000 elapsed_ms=543210 component=recovery event=recovery_step request=987654321 outcome=begin generation=41 attempt=2 duration_ms=0 stage=native_start category=none network_generation=7 tun_generation=3 step=12 network_sampled=false active_transport=not_sampled physical_transport=not_sampled physical_available=false physical_validated=false airplane=false snapshot_lag_ms=4
+MARTEN_CONNECTION_LIFECYCLE time_ms=1792872000012 elapsed_ms=543222 component=recovery event=recovery_step request=987654321 outcome=failed generation=41 attempt=2 duration_ms=12 stage=native_start category=failed network_generation=7 tun_generation=3 step=12 network_sampled=false active_transport=not_sampled physical_transport=not_sampled physical_available=false physical_validated=false airplane=false snapshot_lag_ms=4 url=https://private.example/subscription-secret authorization=Bearer-private-token
+MARTEN_CONNECTION_LIFECYCLE time_ms=1792872000013 elapsed_ms=543223 component=core_ipc event=recovery_step request=987654321 outcome=begin generation=41 attempt=2 duration_ms=0 stage=ipc_send category=none network_generation=7 tun_generation=3 step=13 network_sampled=false active_transport=not_sampled
+MARTEN_CONNECTION_LIFECYCLE time_ms=1792872000014 elapsed_ms=543224 component=core_close event=recovery_step request=987654321 outcome=complete generation=41 attempt=2 duration_ms=1 stage=platform_close category=none network_generation=7 tun_generation=3 step=14 network_sampled=false active_transport=not_sampled
+''';
+
+      final redacted = SensitiveDataRedactor.redact(source);
+
+      for (final token in [
+        'component=recovery',
+        'event=recovery_step',
+        'outcome=begin',
+        'outcome=failed',
+        'stage=native_start',
+        'stage=ipc_send',
+        'stage=platform_close',
+        'generation=41',
+        'attempt=2',
+        'duration_ms=12',
+        'step=12',
+        'network_sampled=false',
+        'active_transport=not_sampled',
+      ]) {
+        expect(redacted, contains(token));
+      }
+      expect(redacted, isNot(contains('private.example')));
+      expect(redacted, isNot(contains('subscription-secret')));
+      expect(redacted, isNot(contains('private-token')));
+    });
+
+    test('keeps safe event fields while removing private exception, account, and endpoint values', () {
+      const source = '''
+MARTEN_CONNECTION_LIFECYCLE component=route_probe event=failed request=31 generation=4 profile_generation=7 attempt=2 step=9 duration_ms=17 stage=tls_handshake category=io_tlsfailure outcome=failed exception="TLS failed for person@example.com at https://edge.private.example/profile/private-token?access_token=private-access-token" device_id=private-device-7 profile_id=profile-private-42 profile-id=profile-private-43 profileId=profile-private-44 metadata={"profile_id":"quoted-profile-private-45","profile-id":"quoted-profile-private-46","profileId":"quoted-profile-private-47","profile_generation":8}
+''';
+
+      final redacted = SensitiveDataRedactor.redact(source);
+
+      for (final safeField in [
+        'component=route_probe',
+        'event=failed',
+        'generation=4',
+        'profile_generation=7',
+        '"profile_generation":8',
+        'attempt=2',
+        'step=9',
+        'duration_ms=17',
+        'stage=tls_handshake',
+        'category=io_tlsfailure',
+        'outcome=failed',
+      ]) {
+        expect(redacted, contains(safeField), reason: safeField);
+      }
+      for (final privateValue in [
+        'person@example.com',
+        'edge.private.example',
+        'profile/private-token',
+        'private-access-token',
+        'private-device-7',
+        'profile-private-42',
+        'profile-private-43',
+        'profile-private-44',
+        'quoted-profile-private-45',
+        'quoted-profile-private-46',
+        'quoted-profile-private-47',
+        'TLS failed for person@example.com',
+      ]) {
+        expect(redacted, isNot(contains(privateValue)), reason: privateValue);
+      }
+      expect(SensitiveDataRedactor.redact(redacted), redacted);
+    });
+
     test('redacts a hostname reconstructed from log chunks', () {
       final chunks = ['outbound packet to split.', 'private.example:443'];
       final redacted = SensitiveDataRedactor.redact(chunks.join());
@@ -118,7 +191,7 @@ void main() {
       const shadowrocketBase64 = 'aHR0cHM6Ly9zZWNyZXQuZXhhbXBsZS9wcm9maWxl';
       const payload =
           'happ://add/$happBase64 '
-          'hiddify://import/https://secret.example/sub/token '
+          'marten://add/https://secret.example/sub/token '
           'shadowrocket://add/sub://$shadowrocketBase64?remark=private '
           'incy://add/https://secret.example/iny';
 
@@ -129,7 +202,7 @@ void main() {
       expect(redacted, isNot(contains('remark=private')));
       expect(redacted, isNot(contains('token')));
       expect(redacted, contains('happ://[redacted-host]/[redacted]'));
-      expect(redacted, contains('hiddify://[redacted-host]/[redacted]'));
+      expect(redacted, contains('marten://[redacted-host]/[redacted]'));
       expect(redacted, contains('shadowrocket://[redacted-host]/[redacted]'));
       expect(redacted, contains('incy://[redacted-host]/[redacted]'));
     });
@@ -300,7 +373,7 @@ push token unregister failed for profile [$profileId]''');
       const routeTag = 'Synthetic Route With Spaces';
       const group = 'Synthetic Group With Spaces';
       const profileId = 'synthetic-profile-id-multiline';
-      final export =
+      const export =
           '''
 route watchdog verified [$routeTag]
 turncoat liveness armed generation=7 inUse=true selectedTag=$routeTag
@@ -382,6 +455,33 @@ uuid=550e8400-e29b-41d4-a716-446655440000}''';
       }
       expect(redactedEndpoints, contains('https://[redacted-host]/[redacted]'));
       expect(redactedEndpoints, contains('[redacted-ip]'));
+    });
+
+    test('redacts plain and quoted token values without masking token-generation counters', () {
+      const source = '''
+token=plain-private-token-42 TOKEN: Bearer-private-token-43
+{"token": "json-private-token-44", "token_generation": 17}
+{'token': 'map-private-token-45', 'token_generation': 18}
+token_generation=19
+''';
+
+      final redacted = SensitiveDataRedactor.redact(source);
+
+      for (final privateValue in [
+        'plain-private-token-42',
+        'Bearer-private-token-43',
+        'json-private-token-44',
+        'map-private-token-45',
+      ]) {
+        expect(redacted, isNot(contains(privateValue)), reason: privateValue);
+      }
+      for (final safeCounter in ['token_generation=19', '"token_generation": 17', "'token_generation': 18"]) {
+        expect(redacted, contains(safeCounter), reason: safeCounter);
+      }
+      expect(redacted, contains('token='));
+      expect(redacted, contains('"token"'));
+      expect(redacted, contains("'token'"));
+      expect(SensitiveDataRedactor.redact(redacted), redacted);
     });
 
     test('ordinary numeric metric lines without candidate markers are unchanged', () {

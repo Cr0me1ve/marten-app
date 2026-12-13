@@ -4,16 +4,16 @@ import 'dart:io';
 import 'package:dartx/dartx_io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
+import 'package:json_path/json_path.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/notification/in_app_notification_controller.dart';
 import 'package:marten/features/connection/data/connection_data_providers.dart';
 import 'package:marten/features/connection/notifier/connection_notifier.dart';
 import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
-import 'package:marten/features/proxy/active/active_proxy_notifier.dart';
+import 'package:marten/features/routing/model/destination_bypass.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
 import 'package:marten/utils/custom_loggers.dart';
 import 'package:marten/utils/platform_utils.dart';
-import 'package:json_path/json_path.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 part 'config_option_notifier.g.dart';
@@ -27,6 +27,16 @@ class ConfigOptionNotifier extends _$ConfigOptionNotifier with AppLogger {
 
     ref.listen(ConfigOptions.singboxConfigOptions, (previous, next) async {
       if (!serviceRunning || previous == null) return;
+      if (next.copyWith(
+            bypassDomains: previous.bypassDomains,
+            bypassIpCidrs: previous.bypassIpCidrs,
+            bypassProcessPaths: previous.bypassProcessPaths,
+          ) ==
+          previous) {
+        // Routing exceptions have a lifecycle-aware owner that also updates
+        // idle/headless snapshots and waits for an in-flight Connect.
+        return;
+      }
       if (next != previous && next != serviceSingboxOptions) {
         if (_lastUpdate == null || DateTime.now().difference(_lastUpdate!) > const Duration(milliseconds: 100)) {
           _lastUpdate = DateTime.now();
@@ -38,7 +48,7 @@ class ConfigOptionNotifier extends _$ConfigOptionNotifier with AppLogger {
             final activeProfile = await ref.read(activeProfileProvider.future);
             return await ref.read(connectionNotifierProvider.notifier).reconnect(activeProfile);
           }
-          state = AsyncData(false);
+          state = const AsyncData(false);
         }
       }
     }, fireImmediately: true);
@@ -123,6 +133,14 @@ class ConfigOptionNotifier extends _$ConfigOptionNotifier with AppLogger {
         final res = JsonPath('\$$query').read(map).firstOrNull;
         if (res?.value case final value?) {
           try {
+            if (option.key == 'bypass-domains') {
+              await ref.read(ConfigOptions.bypassDomains.notifier).update(DestinationBypass.normalizeDomains(value));
+              continue;
+            }
+            if (option.key == 'bypass-ip-cidrs') {
+              await ref.read(ConfigOptions.bypassIpCidrs.notifier).update(DestinationBypass.normalizeIpCidrs(value));
+              continue;
+            }
             await ref.read(option.value.notifier).updateRaw(value);
           } catch (e) {
             loggy.debug("error updating [${option.key}]: $e", e);

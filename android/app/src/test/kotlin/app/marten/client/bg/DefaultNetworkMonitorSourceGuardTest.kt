@@ -82,7 +82,10 @@ class DefaultNetworkMonitorSourceGuardTest {
     @Test
     fun `passive startup wait is callback driven and owner scoped through arrival and Stop`() {
         val source = sourceFile("DefaultNetworkMonitor.kt")
-        val wait = sourceSection(source, "internal suspend fun awaitUsableNetwork(ownerToken: Long)", "internal fun observationRevision(")
+        val monitorWaitStart = source.indexOf("internal suspend fun awaitUsableNetwork(ownerToken: Long)")
+        val monitorWaitEnd = source.indexOf("\n    internal fun currentNetworkEpoch(", monitorWaitStart)
+        check(monitorWaitStart >= 0 && monitorWaitEnd > monitorWaitStart) { "missing owner-scoped awaitUsableNetwork function" }
+        val wait = source.substring(monitorWaitStart, monitorWaitEnd)
         val publish = functionBody(source, "publishIfActive(")
         val stop = functionBody(source, "stop(ownerToken: Long)")
         val service = sourceFile("BoxService.kt")
@@ -116,6 +119,62 @@ class DefaultNetworkMonitorSourceGuardTest {
         assertTrue("the pre/post waiter predicate pins the exact Android user-session epoch", serviceWait.contains("isUserSessionEpochCurrent(userSessionEpoch)"))
         assertTrue("the pre/post waiter predicate pins the exact service start generation", serviceWait.contains("owner.shouldContinueStart(generation)"))
         assertTrue("BoxService rechecks the same service/start/session after network arrival", finalCheck > waitStart)
+    }
+
+    @Test
+    fun `physical network epochs gate interface delivery and readiness without idle retries`() {
+        val source = sourceFile("DefaultNetworkMonitor.kt")
+        val networkPublication = functionBody(source, "publishIfActive(")
+        val currentEpoch = functionBody(source, "currentNetworkEpoch(ownerToken: Long, expectedNetwork: Network?)")
+        val wait = functionBody(source, "awaitInterfaceUpdate(ownerToken: Long, epoch: Long)")
+        val schedule = functionBody(source, "scheduleDefaultInterfaceUpdate(newNetwork: Network?)")
+        val deliver = functionBody(source, "publishInterfaceAddress(")
+
+        assertTrue(
+            "physical network identity must advance independently of interface name and index",
+            source.contains("private data class InterfaceDelivery(val epoch: Long, val address: InterfaceAddress)") &&
+                networkPublication.contains("if (defaultNetwork != network) physicalNetworkEpoch++") &&
+                currentEpoch.contains("defaultNetwork == expectedNetwork"),
+        )
+        val scheduledIdentityCheck = schedule.indexOf("defaultNetwork == newNetwork")
+        val registrationCapture = schedule.indexOf("registration = current")
+        val epochCapture = schedule.indexOf("epoch = physicalNetworkEpoch")
+        assertTrue(
+            "a delayed scheduling call must pair the supplied Network with the current registration and epoch before superseding work",
+            scheduledIdentityCheck >= 0 && registrationCapture > scheduledIdentityCheck &&
+                epochCapture > registrationCapture,
+        )
+        assertTrue(
+            "startup and recovery must wait for the exact active owner and physical-network epoch",
+            wait.contains("activeRegistration?.ownerToken != ownerToken") &&
+                wait.contains("physicalNetworkEpoch != epoch") &&
+                wait.contains("withTimeoutOrNull(INTERFACE_PUBLICATION_TIMEOUT_MS) { completion.await() }"),
+        )
+        assertTrue(
+            "a live Network without resolved interface metadata must stay pending for its readiness event",
+            schedule.contains("if (newNetwork != null && address == null) return@launch") &&
+                schedule.contains("publication.complete(false)"),
+        )
+        val unresolvedLiveNetwork = schedule.indexOf("if (newNetwork != null && address == null) return@launch")
+        val offlineFallback = schedule.indexOf("address ?: InterfaceAddress(\"\", -1)")
+        assertTrue(
+            "only a genuine null Network may reach the offline interface fallback after unresolved live metadata returns",
+            unresolvedLiveNetwork >= 0 && offlineFallback > unresolvedLiveNetwork,
+        )
+        assertTrue(
+            "native delivery must be fenced by owner, listener token, and the epoch that selected the address",
+            deliver.contains("token == interfaceUpdateToken") &&
+                deliver.contains("interfaceListenerRegistration === expectedRegistration") &&
+                deliver.contains("physicalNetworkEpoch == delivery.epoch"),
+        )
+        assertTrue(
+            "same-name/index replacement epochs must cross the epoch-aware native callback",
+            deliver.contains("currentListener.updateDefaultInterfaceForNetwork(address.name, address.index, delivery.epoch)") &&
+                deliver.contains("Libbox.updateDefaultInterfaceForNetwork(currentListener, address.name, address.index, delivery.epoch)"),
+        )
+        val nativeCall = deliver.indexOf("currentListener.updateDefaultInterfaceForNetwork")
+        val commit = deliver.indexOf("expectedRegistration.lastDelivered = delivery")
+        assertTrue("dedup state must commit only after successful native delivery", nativeCall >= 0 && commit > nativeCall)
     }
 
     @Test
@@ -240,6 +299,27 @@ class DefaultNetworkMonitorSourceGuardTest {
     }
 
     @Test
+    fun `lost network is excluded from synchronous and delayed fallback snapshots`() {
+        val listener = sourceFile("DefaultNetworkListener.kt")
+        val actorEnd = listener.indexOf("private fun register()")
+        check(actorEnd > 0) { "missing default network actor" }
+        val actor = listener.substring(listener.indexOf("val networkActor:"), actorEnd)
+        val excludedFallback = functionBody(listener, "findUsableNetwork")
+        val lostLookups = Regex("findUsableNetwork\\(message\\.network\\)").findAll(actor).count()
+
+        assertTrue(
+            "both immediate onLost fallback and delayed confirmation must exclude the exact retired Network",
+            lostLookups == 2 && actor.contains("is NetworkMessage.Lost ->") &&
+                actor.contains("is NetworkMessage.ConfirmLost ->"),
+        )
+        assertTrue(
+            "activeNetwork and allNetworks fallback candidates must reject the excluded Network even if Android still reports it",
+            excludedFallback.contains("?.takeIf { it != excluded && isUsable(it) }") &&
+                excludedFallback.contains("it != excluded && isUsable(it)"),
+        )
+    }
+
+    @Test
     fun `offline startup and route recovery park on the monitor callback without a retry timer`() {
         val service = File("src/main/kotlin/app/marten/client/bg/BoxService.kt").readText()
         val startupMonitor = functionBody(service, "startCoreRuntimeMonitor")
@@ -273,9 +353,7 @@ class DefaultNetworkMonitorSourceGuardTest {
 
         assertTrue(
             "a usable callback after outage must schedule recovery immediately without an artificial settle delay",
-            observed.contains(
-                "settleDelayMs = if (previous == null && network != null) 0L else ROUTE_WAKE_CHECK_DELAY_MS",
-            ),
+            observed.contains("settleDelayMs = 0L"),
         )
     }
 
@@ -285,16 +363,18 @@ class DefaultNetworkMonitorSourceGuardTest {
         val observed = functionBody(service, "onUnderlyingNetworkObserved")
         val staleGuard = observed.indexOf("if (!ServiceLifecycleOwnership.isCurrent(serviceOwnerToken))")
         val staleReturn = observed.indexOf("return", staleGuard)
+        val epoch = observed.indexOf("DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken, network)")
         val observedAssignment = observed.indexOf("val previous = observedUnderlyingNetwork", staleGuard)
         val cacheAssignment = observed.indexOf("observedUnderlyingNetwork = network", observedAssignment)
         val publishCall = observed.indexOf("service.updateUnderlyingNetwork(network)", cacheAssignment)
         val initGuard = observed.indexOf("if (!underlyingNetworkInitialized)", publishCall)
         val initReturn = observed.indexOf("return", initGuard)
-        val duplicateReturn = observed.indexOf("if (previous == network) return", initReturn)
-        val generation = observed.indexOf("val generation = ++networkGeneration", duplicateReturn)
+        val duplicateReturn = observed.indexOf("if (previous == network && generation == networkGeneration) return", initReturn)
+        val generation = observed.indexOf("updateNetworkGeneration(generation)", duplicateReturn)
 
         assertTrue("stale-owner branch must remain the first callback gate", staleGuard >= 0)
         assertTrue("stale-owner guard should return immediately", staleReturn > staleGuard)
+        assertTrue("callback should obtain the exact owner's network epoch before publishing", epoch > staleReturn && epoch < cacheAssignment)
         assertTrue("callback should cache previous network before publishing to VPN service", observedAssignment > staleGuard && cacheAssignment > observedAssignment)
         assertTrue("first callback must publish VPN underlying network before initialization-only return", publishCall > cacheAssignment && publishCall < initReturn)
         assertTrue(
@@ -302,7 +382,7 @@ class DefaultNetworkMonitorSourceGuardTest {
             initGuard > publishCall && initReturn > initGuard,
         )
         assertTrue(
-            "duplicate unchanged callback must skip generation increment and not bypass stale-owner/initialization",
+            "duplicate unchanged callback must skip generation update and not bypass stale-owner/initialization",
             generation > duplicateReturn,
         )
 
@@ -345,10 +425,12 @@ class DefaultNetworkMonitorSourceGuardTest {
                 publish.contains("interfaceListenerRegistration === expectedRegistration") &&
                 publish.contains("token == interfaceUpdateToken"),
         )
+        val nativeCall = publish.indexOf("currentListener.updateDefaultInterfaceForNetwork")
+        val commit = publish.indexOf("expectedRegistration.lastDelivered = delivery")
         assertTrue(
-            "the event must be committed as delivered before invoking the native listener, with failed delivery made retryable",
-            publish.indexOf("expectedRegistration.lastDelivered = address") < publish.indexOf("currentListener.updateDefaultInterface") &&
-                publish.contains("expectedRegistration.lastDelivered = null"),
+            "the epoch/address delivery key must commit only after the native listener accepts the update",
+            nativeCall >= 0 && commit > nativeCall &&
+                publish.contains("previous?.epoch == delivery.epoch && previous.address != delivery.address"),
         )
     }
 

@@ -6,30 +6,38 @@ import org.junit.Test
 
 class ServiceNotificationBytesFormatTest {
     @Test
-    fun `formatter uses decimal SI units from bytes through exabytes`() {
+    fun `formatter follows decimal SI thresholds without skipping a unit`() {
         val cases = listOf(
-            0L to "0 B",
-            9L to "9 B",
-            10L to "10 B",
-            999L to "999 B",
-            1_000L to "1.0 kB",
-            1_000_000L to "1.0 MB",
-            1_000_000_000L to "1.0 GB",
-            1_000_000_000_000L to "1.0 TB",
-            1_000_000_000_000_000L to "1.0 PB",
-            1_000_000_000_000_000_000L to "1.0 EB",
+            FormatCase("zero", 0L, "0 B"),
+            FormatCase("single digit bytes", 9L, "9 B"),
+            FormatCase("two digit bytes", 10L, "10 B"),
+            FormatCase("last byte value below first unit", 999L, "999 B"),
+            FormatCase("kilo threshold", 1_000L, "1.0 kB"),
+            FormatCase("mega threshold", 1_000_000L, "1.0 MB"),
+            FormatCase("giga threshold", 1_000_000_000L, "1.0 GB"),
+            FormatCase("tera threshold", 1_000_000_000_000L, "1.0 TB"),
+            FormatCase("peta threshold", 1_000_000_000_000_000L, "1.0 PB"),
+            FormatCase("exa threshold", 1_000_000_000_000_000_000L, "1.0 EB"),
         )
-        cases.forEach { (bytes, expected) -> assertEquals("$bytes bytes", expected, formatNotificationBytes(bytes)) }
+        cases.forEach { case ->
+            assertEquals(case.name, case.expected, formatNotificationBytes(case.bytes))
+        }
     }
 
     @Test
-    fun `formatter rounds half up and switches precision at rounded ten`() {
-        assertEquals("9.5 kB", formatNotificationBytes(9_499L))
-        assertEquals("1.0 kB", formatNotificationBytes(1_049L))
-        assertEquals("1.1 kB", formatNotificationBytes(1_050L))
-        assertEquals("10 kB", formatNotificationBytes(9_999L))
-        assertEquals("1000 kB", formatNotificationBytes(999_999L))
-        assertEquals("1.0 MB", formatNotificationBytes(1_000_000L))
+    fun `formatter rounds half up before choosing display precision`() {
+        val cases = listOf(
+            FormatCase("just below half kilobyte tenth", 1_049L, "1.0 kB"),
+            FormatCase("half kilobyte tenth", 1_050L, "1.1 kB"),
+            FormatCase("fractional unit near ten", 9_499L, "9.5 kB"),
+            FormatCase("integer precision begins at ten", 9_999L, "10 kB"),
+            FormatCase("rounds into ten and drops the decimal", 9_950L, "10 kB"),
+            FormatCase("last kilobyte before mega rollover", 999_999L, "1000 kB"),
+            FormatCase("mega rollover", 1_000_000L, "1.0 MB"),
+        )
+        cases.forEach { case ->
+            assertEquals(case.name, case.expected, formatNotificationBytes(case.bytes))
+        }
     }
 
     @Test
@@ -49,4 +57,6 @@ class ServiceNotificationBytesFormatTest {
             Locale.setDefault(original)
         }
     }
+
+    private data class FormatCase(val name: String, val bytes: Long, val expected: String)
 }

@@ -9,50 +9,31 @@ import 'package:marten/singbox/model/core_status.dart';
 void main() {
   Future<TranslationsEn> loadRuTranslations() => AppLocale.ru.build();
 
-  test('Flutter reconnect defers to Android native recovery transitions', () {
-    expect(
-      shouldDeferFlutterReconnect(
-        isAndroid: true,
-        nativeRecoveryInProgress: true,
-        platformStatus: const CoreStatus.started(),
-      ),
-      isTrue,
-    );
-    expect(
-      shouldDeferFlutterReconnect(
-        isAndroid: true,
-        nativeRecoveryInProgress: false,
-        platformStatus: const CoreStatus.starting(),
-      ),
-      isTrue,
-    );
-    expect(
-      shouldDeferFlutterReconnect(
-        isAndroid: true,
-        nativeRecoveryInProgress: false,
-        platformStatus: const CoreStatus.stopping(),
-      ),
-      isTrue,
-    );
-  });
-
-  test('Flutter reconnect remains available outside Android native recovery', () {
-    expect(
-      shouldDeferFlutterReconnect(
-        isAndroid: true,
-        nativeRecoveryInProgress: false,
-        platformStatus: const CoreStatus.started(),
-      ),
-      isFalse,
-    );
-    expect(
-      shouldDeferFlutterReconnect(
-        isAndroid: false,
-        nativeRecoveryInProgress: true,
-        platformStatus: const CoreStatus.starting(),
-      ),
-      isFalse,
-    );
+  group('native recovery ownership', () {
+    final statuses = <CoreStatus?>[
+      null,
+      const CoreStatus.stopped(),
+      const CoreStatus.starting(),
+      const CoreStatus.started(),
+      const CoreStatus.stopping(),
+    ];
+    for (final isAndroid in [true, false]) {
+      for (final recovering in [true, false]) {
+        for (final status in statuses) {
+          test('Android=$isAndroid, recovering=$recovering, platform=$status', () {
+            final transitional = status is CoreStarting || status is CoreStopping;
+            expect(
+              shouldDeferFlutterReconnect(
+                isAndroid: isAndroid,
+                nativeRecoveryInProgress: recovering,
+                platformStatus: status,
+              ),
+              isAndroid && (recovering || transitional),
+            );
+          });
+        }
+      }
+    }
   });
 
   test('persistent connection status stream does not self-invalidate lifecycle work', () {

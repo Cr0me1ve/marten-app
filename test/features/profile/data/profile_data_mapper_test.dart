@@ -4,39 +4,42 @@ import 'package:marten/features/profile/data/profile_data_mapper.dart';
 import 'package:marten/features/profile/model/profile_entity.dart';
 
 void main() {
-  test('stores subscription expiration without traffic metadata', () {
-    final expiresAt = DateTime.utc(2026, 8, 14, 18, 45);
-    final entry = ProfileEntity.remote(
-      id: 'profile-1',
-      active: true,
-      name: 'Family VPN',
-      url: 'https://edge.example.com/sub/token',
-      lastUpdate: DateTime.utc(2026, 7, 14),
-      expiresAt: expiresAt,
-    ).toInsertEntry();
+  final cases = <({String name, DateTime? expiresAt})>[
+    (name: 'finite expiration', expiresAt: DateTime.utc(2026, 8, 14, 18, 45)),
+    (name: 'no expiration', expiresAt: null),
+  ];
 
-    expect(entry.expire.value, expiresAt);
-    expect(entry.upload.value, isNull);
-    expect(entry.download.value, isNull);
-    expect(entry.total.value, isNull);
-  });
+  for (final testCase in cases) {
+    test('persists and restores ${testCase.name} without inventing traffic metadata', () {
+      final original = ProfileEntity.remote(
+        id: 'profile-${testCase.name.replaceAll(' ', '-')}',
+        active: true,
+        name: 'Family VPN',
+        url: 'https://edge.example.test/subscription',
+        lastUpdate: DateTime.utc(2026, 7, 14, 10, 30),
+        expiresAt: testCase.expiresAt,
+      );
 
-  test('restores subscription expiration without creating fake traffic info', () {
-    final expiresAt = DateTime.utc(2026, 8, 14, 18, 45);
-    final profile =
-        ProfileEntry(
-              id: 'profile-1',
-              type: ProfileType.remote,
-              active: true,
-              name: 'Family VPN',
-              url: 'https://edge.example.com/sub/token',
-              lastUpdate: DateTime.utc(2026, 7, 14),
-              revision: 0,
-              expire: expiresAt,
-            ).toEntity()
-            as RemoteProfileEntity;
+      final stored = original.toInsertEntry();
+      final restored =
+          ProfileEntry(
+                id: 'profile-${testCase.name.replaceAll(' ', '-')}',
+                type: ProfileType.remote,
+                active: true,
+                name: 'Family VPN',
+                url: 'https://edge.example.test/subscription',
+                lastUpdate: DateTime.utc(2026, 7, 14, 10, 30),
+                revision: 0,
+                expire: stored.expire.value,
+              ).toEntity()
+              as RemoteProfileEntity;
 
-    expect(profile.expiresAt, expiresAt);
-    expect(profile.subInfo, isNull);
-  });
+      expect(stored.expire.value, testCase.expiresAt);
+      expect(restored.expiresAt, testCase.expiresAt);
+      expect(stored.upload.value, isNull);
+      expect(stored.download.value, isNull);
+      expect(stored.total.value, isNull);
+      expect(restored.subInfo, isNull);
+    });
+  }
 }

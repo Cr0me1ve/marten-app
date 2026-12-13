@@ -30,29 +30,29 @@ void main() {
 
   tearDown(() async {
     await controller.removePrinter('app');
+    await controller.removePrinter('capture');
     Loggy.initLoggy(logPrinter: const ConsolePrinter(), logOptions: const LogOptions(LogLevel.info));
     await logDirectory.delete(recursive: true);
   });
 
-  test('applyDebugMode enables debug records only when requested', () {
-    LoggerController.applyDebugMode(true);
-    controller.loggy.debug('debug-enabled');
+  for (final scenario in <({String name, bool debugMode, List<String> visible})>[
+    (name: 'enabled', debugMode: true, visible: <String>['debug', 'info']),
+    (name: 'disabled', debugMode: false, visible: <String>['info']),
+  ]) {
+    test('applyDebugMode ${scenario.name} controls the visible log levels', () {
+      LoggerController.applyDebugMode(scenario.debugMode);
+      runZoned(() {
+        controller.loggy.debug('debug');
+        controller.loggy.info('info');
+      }, zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}));
 
-    expect(capture.records.map((record) => record.message), contains('debug-enabled'));
-    expect(capture.records.single.level, LogLevel.debug);
-  });
-
-  test('applyDebugMode filters debug records but preserves info records when disabled', () {
-    LoggerController.applyDebugMode(false);
-    runZoned(() {
-      controller.loggy.debug('debug-disabled');
-      controller.loggy.info('info-disabled');
-    }, zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}));
-
-    expect(capture.records.map((record) => record.message), isNot(contains('debug-disabled')));
-    expect(capture.records.map((record) => record.message), contains('info-disabled'));
-    expect(capture.records.single.level, LogLevel.info);
-  });
+      expect(capture.records.map((record) => record.message), orderedEquals(scenario.visible));
+      expect(
+        capture.records.map((record) => record.level),
+        orderedEquals(scenario.visible.map((message) => message == 'debug' ? LogLevel.debug : LogLevel.info)),
+      );
+    });
+  }
 
   test('ConsolePrinter at info level drops debug but preserves info without printing to the test output', () {
     final lines = <String>[];
@@ -70,11 +70,16 @@ void main() {
 
   test('mobile-style quiet console still persists debug records after debug mode is enabled', () async {
     LoggerController.applyDebugMode(true);
-    controller.loggy.debug('persisted-debug');
+    final consoleLines = <String>[];
+    runZoned(
+      () => controller.loggy.debug('persisted-debug'),
+      zoneSpecification: ZoneSpecification(print: (_, _, _, line) => consoleLines.add(line)),
+    );
 
     await controller.removePrinter('app');
     final content = await File('${logDirectory.path}/app.log').readAsString();
     expect(content, contains('persisted-debug'));
+    expect(consoleLines, isEmpty, reason: 'quiet console filters debug while file logging retains it');
   });
 
   test('postInit applies the bool supplied by the caller', () {

@@ -4,39 +4,42 @@ import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EnergyDiagnosticsTest {
     @Test
-    fun `proc stat parser handles spaces and closing parentheses in comm and reads selected fields`() {
-        val parsed = parseEnergyStat(procStat("worker ) with spaces", utime = 123, stime = 45, threads = 7, start = 9876))
-
-        assertNotNull(parsed)
-        assertEquals(168L, parsed!!.cpuTicks)
-        assertEquals(9876L, parsed.startTicks)
-        assertEquals(7L, parsed.threadCount)
+    fun `proc stat parser preserves selected counters for realistic comm delimiters`() {
+        for (comm in listOf("worker", "worker with spaces", "worker ) with spaces", "nested (worker)")) {
+            assertEquals(
+                "comm=$comm",
+                EnergyThreadStat(cpuTicks = 168L, startTicks = 9876L, threadCount = 7L),
+                parseEnergyStat(procStat(comm, utime = 123, stime = 45, threads = 7, start = 9876)),
+            )
+        }
     }
 
     @Test
-    fun `proc stat parser rejects malformed and incomplete required fields`() {
-        assertNull(parseEnergyStat("17 (no closing delimiter S 1 2 3"))
-        assertNull(parseEnergyStat("17 (worker) S 1 2 3"))
-        assertNull(parseEnergyStat(procStat("worker", utime = "bad")))
-        assertNull(parseEnergyStat(procStat("worker", stime = "bad")))
-        assertNull(parseEnergyStat(procStat("worker", threads = "bad")))
-        assertNull(parseEnergyStat(procStat("worker", start = "bad")))
+    fun `proc stat parser rejects absent malformed and overflowing required fields`() {
+        val malformed = listOf(
+            "", "17 (no closing delimiter S 1 2 3", "17 (worker) S 1 2 3",
+            procStat("worker", utime = "bad"), procStat("worker", stime = "bad"),
+            procStat("worker", threads = "bad"), procStat("worker", start = "bad"),
+            procStat("worker", utime = "9223372036854775808"),
+        )
+        malformed.forEachIndexed { index, input -> assertNull("invalid proc record $index", parseEnergyStat(input)) }
     }
 
     @Test
-    fun `monotonic deltas mark missing counters and resets unknown`() {
-        assertEquals(-1L, energyCounterDelta(10, null))
-        assertEquals(-1L, energyCounterDelta(10, -1))
-        assertEquals(-1L, energyCounterDelta(9, 10))
-        assertEquals(0L, energyCounterDelta(10, 10))
-        assertEquals(7L, energyCounterDelta(17, 10))
+    fun `counter baselines resets zero and large valid intervals remain distinct`() {
+        data class Delta(val current: Long, val previous: Long?, val expected: Long)
+        for (case in listOf(
+            Delta(10, null, -1), Delta(10, -1, -1), Delta(9, 10, -1),
+            Delta(10, 10, 0), Delta(17, 10, 7), Delta(Long.MAX_VALUE, Long.MAX_VALUE - 3, 3),
+        )) {
+            assertEquals("$case", case.expected, energyCounterDelta(case.current, case.previous))
+        }
     }
 
     @Test
@@ -67,41 +70,44 @@ class EnergyDiagnosticsTest {
     }
 
     @Test
-    fun `thread classification emits only fixed categories and maps unknown names to other`() {
-        val samples = listOf(
-            energyThreadCategory("main-like-private-name", main = true),
-            energyThreadCategory("FlutterWorker.ui", main = false),
-            energyThreadCategory("FlutterWorker.raster", main = false),
-            energyThreadCategory("FlutterWorker.io", main = false),
-            energyThreadCategory("Binder:123_4", main = false),
-            energyThreadCategory("grpc-poller", main = false),
-            energyThreadCategory("marten-energy", main = false),
-            energyThreadCategory("HeapTaskDaemon", main = false),
-            energyThreadCategory("sensitive-custom-thread-42", main = false),
+    fun `thread classification never publishes dynamic thread identity`() {
+        val cases = listOf(
+            "FlutterWorker.ui" to "flutter_ui", "FlutterWorker.raster" to "flutter_raster",
+            "FlutterWorker.io" to "flutter_io", "Binder:123_4" to "binder", "GRPC-poller" to "grpc",
+            "marten-energy-worker" to "diagnostics", "Dart Profiler" to "diagnostics",
+            "Sampling Profiler" to "diagnostics", "marten-art-worker" to "diagnostics",
+            "HeapTaskDaemon" to "runtime", "FinalizerDaemon" to "runtime",
+            "sensitive-custom-thread-42" to "other", "" to "other",
         )
-
-        assertEquals(listOf("main", "flutter_ui", "flutter_raster", "flutter_io", "binder", "grpc", "diagnostics", "runtime", "other"), samples)
-        assertTrue(samples.all { it in ENERGY_THREAD_CATEGORIES })
-        assertFalse(samples.any { it.contains("sensitive") || it.contains("123") })
+        for ((name, category) in cases) {
+            assertEquals(category, energyThreadCategory(name, main = false))
+            assertTrue(category in ENERGY_THREAD_CATEGORIES)
+            assertEquals("main identity takes priority over names", "main", energyThreadCategory(name, main = true))
+        }
     }
 
     @Test
-    fun `append rotates a bounded current file before writing the next record`() {
+    fun `rotation uses UTF8 byte size keeps exact boundary and replaces only previous segment`() {
         val dir = Files.createTempDirectory("marten-energy-").toFile()
         try {
-            val current = File(dir, "energy-app.log")
-            val original = "x".repeat(EnergyDiagnostics.MAX_FILE_BYTES.toInt() - 2)
-            current.writeText(original)
-
-            appendEnergyRecord(current, "y\n")
-            assertEquals(EnergyDiagnostics.MAX_FILE_BYTES, current.length())
-            appendEnergyRecord(current, "z\n")
-
-            assertEquals(original + "y\n", File(dir, "energy-app.log.old").readText())
-            assertEquals("z\n", current.readText())
-            assertTrue(current.length() <= EnergyDiagnostics.MAX_FILE_BYTES)
+            for (lastRecord in listOf("y\n", "é\n")) {
+                val current = File(dir, "energy-app.log")
+                val old = File(dir, "energy-app.log.old")
+                val unrelated = File(dir, "unrelated.log").apply { writeText("other owner") }
+                old.writeText("previous rotation")
+                val original = "x".repeat(EnergyDiagnostics.MAX_FILE_BYTES.toInt() - lastRecord.toByteArray(Charsets.UTF_8).size)
+                current.writeText(original)
+                appendEnergyRecord(current, lastRecord)
+                assertEquals(EnergyDiagnostics.MAX_FILE_BYTES, current.length())
+                assertEquals("previous rotation", old.readText())
+                appendEnergyRecord(current, "z\n")
+                assertEquals(original + lastRecord, old.readText())
+                assertEquals("z\n", current.readText())
+                assertEquals("other owner", unrelated.readText())
+                assertTrue(current.length() <= EnergyDiagnostics.MAX_FILE_BYTES)
+            }
         } finally {
-            dir.deleteRecursively()
+            assertTrue(dir.deleteRecursively())
         }
     }
 

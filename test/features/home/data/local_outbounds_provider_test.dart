@@ -1,11 +1,162 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:marten/features/connection/data/selected_connection_plan.dart';
 import 'package:marten/features/home/data/local_outbounds_provider.dart';
+import 'package:marten/features/profile/data/profile_mutation_coordinator.dart';
+import 'package:marten/features/profile/data/profile_path_resolver.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+Map<String, dynamic> _rememberedSelectionConfig({
+  String alphaServerName = 'alpha.example.test',
+  String betaServerName = 'beta.example.test',
+  String alphaUuid = '00000000-0000-0000-0000-000000000001',
+  String betaUuid = '00000000-0000-0000-0000-000000000002',
+  String betaSourceTag = 'publisher-beta',
+  String betaRuntimeTag = 'Beta',
+  String betaSourceId = 'stable-beta-id',
+  String betaAuthKey = 'synthetic-selection-auth',
+  String expiresAt = '2999-12-01T00:00:00Z',
+  String displayName = 'Synthetic route',
+  String provenanceNote = 'original provenance label',
+  String optionalMetadata = 'original optional metadata',
+  bool ambiguousBeta = false,
+  bool xrayBeta = false,
+  bool reverseSelectableOutbounds = false,
+  String? betaHelperServer,
+}) => {
+  'route': {'final': betaRuntimeTag},
+  'outbounds': [
+    if (reverseSelectableOutbounds && xrayBeta)
+      {
+        'type': 'xray',
+        'tag': betaRuntimeTag,
+        'xconfig': {
+          'outbounds': [
+            {
+              'protocol': 'vless',
+              'settings': {
+                'vnext': [
+                  {
+                    'address': 'beta.example.test',
+                    'port': 443,
+                    'users': [
+                      {'id': betaUuid, 'encryption': 'none'},
+                    ],
+                  },
+                ],
+              },
+              'streamSettings': {
+                'network': 'tcp',
+                'security': 'tls',
+                'tlsSettings': {'serverName': betaServerName},
+              },
+            },
+          ],
+        },
+      }
+    else if (reverseSelectableOutbounds)
+      {
+        'type': 'vless',
+        'tag': betaRuntimeTag,
+        'server': 'beta.example.test',
+        'server_port': 443,
+        'uuid': betaUuid,
+        'tls': {'enabled': true, 'server_name': betaServerName},
+        if (betaHelperServer != null) 'detour': 'Beta helper',
+      },
+    {
+      'type': 'vless',
+      'tag': 'Alpha',
+      'server': 'alpha.example.test',
+      'server_port': 443,
+      'uuid': alphaUuid,
+      'tls': {'enabled': true, 'server_name': alphaServerName},
+    },
+    if (!reverseSelectableOutbounds && !xrayBeta)
+      {
+        'type': 'vless',
+        'tag': betaRuntimeTag,
+        'server': 'beta.example.test',
+        'server_port': 443,
+        'uuid': betaUuid,
+        'tls': {'enabled': true, 'server_name': betaServerName},
+        if (betaHelperServer != null) 'detour': 'Beta helper',
+      }
+    else if (!reverseSelectableOutbounds && xrayBeta)
+      {
+        'type': 'xray',
+        'tag': betaRuntimeTag,
+        'xconfig': {
+          'outbounds': [
+            {
+              'protocol': 'vless',
+              'settings': {
+                'vnext': [
+                  {
+                    'address': 'beta.example.test',
+                    'port': 443,
+                    'users': [
+                      {'id': betaUuid, 'encryption': 'none'},
+                    ],
+                  },
+                ],
+              },
+              'streamSettings': {
+                'network': 'tcp',
+                'security': 'tls',
+                'tlsSettings': {'serverName': betaServerName},
+              },
+            },
+          ],
+        },
+      },
+    if (betaHelperServer != null)
+      {'type': 'socks', 'tag': 'Beta helper', 'server': betaHelperServer, 'server_port': 1080},
+    {'type': 'direct', 'tag': 'direct'},
+  ],
+  'subscription': {
+    'import_provenance': {
+      'version': 1,
+      'routes': {
+        'Alpha': {
+          'source_tag': 'publisher-alpha',
+          'runtime_tag': 'Alpha',
+          'source_id': 'stable-alpha-id',
+          'options_tag': 'publisher-alpha',
+          'ambiguous': false,
+          'description': provenanceNote,
+        },
+        betaRuntimeTag: {
+          'source_tag': betaSourceTag,
+          'runtime_tag': betaRuntimeTag,
+          'source_id': betaSourceId,
+          'options_tag': betaSourceTag,
+          'ambiguous': ambiguousBeta,
+          'unknown_optional_provenance': optionalMetadata,
+        },
+      },
+    },
+    'outbound_options': {
+      betaSourceTag: {
+        'continuity': {
+          'version': 1,
+          'credential_id': 'synthetic-fixture-credential',
+          'auth_key': betaAuthKey,
+          'authorization_expires_at': expiresAt,
+          'description': displayName,
+          'display_name': displayName,
+          'unknown_optional_continuity': optionalMetadata,
+        },
+        'unknown_optional_metadata': optionalMetadata,
+      },
+    },
+  },
+};
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -78,13 +229,7 @@ void main() {
         ),
       );
 
-      final result = await nativeTLSHandshakeProbe(
-        '203.0.113.21',
-        443,
-        serverName: 'edge.example',
-        channel: methodChannel,
-        isAndroid: true,
-      );
+      final result = await nativeTLSHandshakeProbe('203.0.113.21', 443, serverName: 'edge.example', isAndroid: true);
 
       expect(captured?.method, 'tls_ping');
       expect(captured?.arguments, {
@@ -113,7 +258,7 @@ void main() {
         ),
       );
 
-      final result = await nativeTLSHandshakeProbe('203.0.113.31', 443, channel: methodChannel, isAndroid: true);
+      final result = await nativeTLSHandshakeProbe('203.0.113.31', 443, isAndroid: true);
 
       expect(captured?.arguments, {
         'host': '203.0.113.31',
@@ -151,7 +296,6 @@ void main() {
           outbound.serverPort,
           serverName: outbound.tlsServerName,
           allowUntrusted: outbound.tlsProbeAllowsUntrusted,
-          channel: methodChannel,
           isAndroid: true,
         );
 
@@ -307,6 +451,11 @@ void main() {
       var requests = 0;
       var activeRequests = 0;
       var maxActiveRequests = 0;
+      final firstWaveStarted = Completer<void>();
+      final releaseFirstWave = Completer<void>();
+      addTearDown(() {
+        if (!releaseFirstWave.isCompleted) releaseFirstWave.complete();
+      });
       const totalRequestsPerProfile = 11;
 
       httpServer.listen((request) async {
@@ -316,11 +465,15 @@ void main() {
           maxActiveRequests = activeRequests;
         }
 
-        await Future.delayed(const Duration(milliseconds: 200));
-        request.response.statusCode = HttpStatus.ok;
-        request.response.write('{"ok":true}');
-        request.response.close();
-        activeRequests -= 1;
+        if (requests == 20 && !firstWaveStarted.isCompleted) firstWaveStarted.complete();
+        try {
+          await releaseFirstWave.future;
+          request.response.statusCode = HttpStatus.ok;
+          request.response.write('{"ok":true}');
+          await request.response.close();
+        } finally {
+          activeRequests -= 1;
+        }
       });
 
       final container = ProviderContainer();
@@ -359,15 +512,10 @@ void main() {
           .read(localPingProvider.notifier)
           .pingAll(profileBId, profileBOutbounds, mode: LocalPingMode.connectedRoute);
 
-      await Future.delayed(const Duration(milliseconds: 100));
-      var attempts = 0;
-      while (requests < totalRequestsPerProfile * 2 && attempts < 20) {
-        await Future.delayed(const Duration(milliseconds: 50));
-        attempts++;
-      }
-      expect(requests, greaterThanOrEqualTo(totalRequestsPerProfile * 2));
-      expect(maxActiveRequests, greaterThan(11));
-      expect(maxActiveRequests, lessThanOrEqualTo(20));
+      await firstWaveStarted.future.timeout(const Duration(seconds: 2));
+      expect(requests, 20, reason: 'the scheduler admits its full shared limit across both profiles');
+      expect(activeRequests, 20);
+      expect(maxActiveRequests, 20);
 
       for (final outbound in profileAOutbounds) {
         expect(container.read(localPingProvider)[profileAId]?[outbound.tag], isNotNull);
@@ -376,13 +524,14 @@ void main() {
         expect(container.read(localPingProvider)[profileBId]?[outbound.tag], isNotNull);
       }
 
-      await profileBPing;
+      releaseFirstWave.complete();
+      await Future.wait([profileAPing, profileBPing]).timeout(const Duration(seconds: 3));
+      expect(requests, totalRequestsPerProfile * 2, reason: 'the queued requests run after first-wave completion');
       for (final outbound in profileBOutbounds) {
         expect(container.read(localPingProvider)[profileBId]?[outbound.tag], isPositive);
       }
       expect(container.read(localPingProvider)[profileAId], isNotNull);
 
-      await profileAPing;
       final profileAState = container.read(localPingProvider)[profileAId]!;
       final profileBState = container.read(localPingProvider)[profileBId]!;
       expect(profileAState.length, profileAOutbounds.length);
@@ -395,6 +544,72 @@ void main() {
       }
       expect(profileAState[sharedTag], isPositive);
       expect(profileBState[sharedTag], isPositive);
+    });
+
+    test('clearing a profile retires its old ping generation before the replacement publishes', () async {
+      const profileId = 'generation-profile';
+      const sharedTag = 'same-tag';
+      final previousHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = previousHttpOverrides);
+
+      final httpServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => httpServer.close(force: true));
+      final oldRequestStarted = Completer<void>();
+      final oldRequestRelease = Completer<void>();
+      final oldRequestFinished = Completer<void>();
+      addTearDown(() {
+        if (!oldRequestRelease.isCompleted) oldRequestRelease.complete();
+      });
+      httpServer.listen((request) async {
+        if (request.uri.queryParameters['run'] == 'old') {
+          if (!oldRequestStarted.isCompleted) oldRequestStarted.complete();
+          try {
+            await oldRequestRelease.future;
+            request.response.statusCode = HttpStatus.ok;
+            request.response.write('{"ok":true}');
+            await request.response.close();
+          } catch (_) {
+            // Clearing the profile can close this request's client first.
+          } finally {
+            if (!oldRequestFinished.isCompleted) oldRequestFinished.complete();
+          }
+          return;
+        }
+
+        request.response.statusCode = HttpStatus.ok;
+        request.response.write('{"ok":true}');
+        await request.response.close();
+      });
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final notifier = container.read(localPingProvider.notifier);
+      final host = InternetAddress.loopbackIPv4.address;
+      LocalOutbound outbound(String run) => LocalOutbound(
+        tag: sharedTag,
+        type: 'hysteria2',
+        server: host,
+        serverPort: 443,
+        usesTurncoat: true,
+        tunnelPingUrl: 'http://$host:${httpServer.port}/tunnel/ping?run=$run',
+        callUrls: ['http://$host:${httpServer.port}/'],
+      );
+
+      final oldRun = notifier.pingAll(profileId, [outbound('old')], mode: LocalPingMode.connectedRoute);
+      await oldRequestStarted.future.timeout(const Duration(seconds: 2));
+      notifier.clear(profileId);
+      expect(container.read(localPingProvider).containsKey(profileId), isFalse);
+
+      final currentRun = notifier.pingAll(profileId, [outbound('current')], mode: LocalPingMode.connectedRoute);
+      await currentRun.timeout(const Duration(seconds: 2));
+      final currentValue = container.read(localPingProvider)[profileId]?[sharedTag];
+      expect(currentValue, isPositive, reason: 'the replacement generation published its successful route ping');
+
+      oldRequestRelease.complete();
+      await oldRequestFinished.future.timeout(const Duration(seconds: 2));
+      await oldRun.timeout(const Duration(seconds: 2));
+      expect(container.read(localPingProvider)[profileId]?[sharedTag], currentValue);
     });
 
     test('parses visible outbounds in subscription order', () {
@@ -796,8 +1011,15 @@ void main() {
       ];
 
       for (final testCase in cases) {
-        final firstOutbound = (testCase.raw['outbounds'] as List).first as Map<String, Object>;
-        final String tag = firstOutbound['tag'] as String;
+        final rawOutbounds = switch (testCase.raw['outbounds']) {
+          final List<Map<String, Object?>> value => value,
+          _ => throw StateError('fixture requires an outbound list'),
+        };
+        if (rawOutbounds.isEmpty) throw StateError('fixture requires a first outbound map');
+        final firstValue = rawOutbounds.first;
+        final rawTag = firstValue['tag'];
+        if (rawTag is! String) throw StateError('fixture outbound requires a tag');
+        final tag = rawTag;
         final raw = jsonEncode(testCase.raw);
         final outbounds = parseLocalOutbounds(raw);
         final outbound = outbounds.singleWhere((outbound) => outbound.tag == tag);
@@ -947,12 +1169,90 @@ void main() {
       });
     });
 
+    test('stale connected-route completion cannot overwrite or clear newer pending pings', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      const profileId = 'overlapping-connected-route-profile';
+      const shared = LocalOutbound(tag: 'Shared', type: 'vless', server: 'shared.example', serverPort: 443);
+      const extra = LocalOutbound(tag: 'Extra', type: 'vless', server: 'extra.example', serverPort: 443);
+      final localPing = container.read(localPingProvider.notifier);
+
+      final oldRequest = localPing.beginPending(profileId, [shared]);
+      final currentRequest = localPing.beginPending(profileId, [shared, extra]);
+      expect(currentRequest, isNot(oldRequest));
+
+      localPing.recordPending(profileId, oldRequest, shared.tag, 12);
+      localPing.finishPending(profileId, oldRequest);
+      expect(container.read(localPingProvider)[profileId], {'Shared': 0, 'Extra': 0});
+
+      localPing.recordPending(profileId, currentRequest, shared.tag, 37);
+      localPing.finishPending(profileId, currentRequest);
+
+      expect(container.read(localPingProvider)[profileId], {'Shared': 37});
+    });
+
     test('resolves pending, remembered, then first sorted tag', () {
       const tags = ['Alpha', 'Beta', 'Gamma'];
 
       expect(resolveSelectedOutboundTag(tags, pending: 'Gamma', remembered: 'Beta'), 'Gamma');
       expect(resolveSelectedOutboundTag(tags, pending: 'Missing', remembered: 'Beta'), 'Beta');
       expect(resolveSelectedOutboundTag(tags, remembered: 'Missing'), 'Alpha');
+    });
+
+    test('pending selection is scoped to profile, route fingerprint, and profile revision', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final pending = container.read(pendingProxySelectionProvider.notifier);
+      pending.selectForProfile('profile-a', 'Beta', fingerprint: 'route-fingerprint-a', revision: 7);
+
+      expect(pending.selectedForProfile('profile-a', fingerprint: 'route-fingerprint-a', revision: 7), 'Beta');
+      expect(pending.selectedForProfile('profile-b', fingerprint: 'route-fingerprint-a', revision: 7), isNull);
+      expect(pending.selectedForProfile('profile-a', fingerprint: 'route-fingerprint-a', revision: 8), isNull);
+      expect(pending.selectedForProfile('profile-a', fingerprint: 'route-fingerprint-b', revision: 7), isNull);
+    });
+
+    test('pending outbound selection wrapper rejects a changed selected route or source order', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final pending = container.read(pendingProxySelectionProvider.notifier);
+      const origin = 'https://subscription.example.test';
+      const outbounds = [
+        LocalOutbound(
+          tag: 'Alpha',
+          type: 'vless',
+          server: 'alpha.example',
+          serverPort: 443,
+          selectionIdentity: 'alpha-security',
+          selectionSourceIdentity: 'alpha-source',
+        ),
+        LocalOutbound(
+          tag: 'Beta',
+          type: 'vless',
+          server: 'beta.example',
+          serverPort: 443,
+          selectionIdentity: 'beta-security',
+          selectionSourceIdentity: 'beta-source',
+        ),
+      ];
+      final changedBeta = [
+        outbounds.first,
+        const LocalOutbound(
+          tag: 'Beta',
+          type: 'vless',
+          server: 'beta.example',
+          serverPort: 443,
+          selectionIdentity: 'changed-beta-security',
+          selectionSourceIdentity: 'beta-source',
+        ),
+      ];
+
+      pending.selectForOutbounds('profile-a', 'Beta', outbounds, origin: origin, revision: 7);
+
+      expect(pending.selectedForOutbounds('profile-a', outbounds, origin: origin, revision: 7), 'Beta');
+      expect(pending.selectedForOutbounds('profile-b', outbounds, origin: origin, revision: 7), isNull);
+      expect(pending.selectedForOutbounds('profile-a', outbounds, origin: origin, revision: 8), isNull);
+      expect(pending.selectedForOutbounds('profile-a', changedBeta, origin: origin, revision: 7), isNull);
+      expect(pending.selectedForOutbounds('profile-a', outbounds.reversed, origin: origin, revision: 7), isNull);
     });
 
     test('ignores legacy remembered proxy tags without an outbound fingerprint', () async {
@@ -990,6 +1290,317 @@ void main() {
           'Gamma',
         ], remembered: notifier.rememberedTagFor('profile-a', ['Alpha', 'Beta', 'Gamma'])),
         'Alpha',
+      );
+    });
+
+    test('keeps remembered B when only unselected A security settings change', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final originalOutbounds = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+      final updatedOutbounds = parseLocalOutbounds(
+        jsonEncode(_rememberedSelectionConfig(alphaUuid: '00000000-0000-0000-0000-000000000099')),
+      );
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', originalOutbounds, origin: origin);
+
+      expect(notifier.rememberedForOutbounds('profile-a', updatedOutbounds, origin: origin), 'Beta');
+      final persisted = prefs.getString('selected_proxy_by_profile')!;
+      expect(persisted, contains('source_identity'));
+      expect(persisted, contains('security_identity'));
+      expect(persisted, isNot(contains('alpha.example.test')));
+      expect(persisted, isNot(contains('synthetic-selection-auth')));
+    });
+
+    test('keeps remembered B across display, provenance, optional metadata, and continuity changes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final firstOutbounds = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+      final refreshedOutbounds = parseLocalOutbounds(
+        jsonEncode(
+          _rememberedSelectionConfig(
+            expiresAt: '2999-12-02T00:00:00Z',
+            displayName: 'After refresh',
+            betaAuthKey: 'refreshed-continuity-token',
+            provenanceNote: 'new publisher bookkeeping',
+            optionalMetadata: 'future optional value',
+          ),
+        ),
+      );
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', firstOutbounds, origin: origin);
+
+      expect(notifier.rememberedForOutbounds('profile-a', refreshedOutbounds, origin: origin), 'Beta');
+    });
+
+    test('invalidates remembered B when its credential, TLS identity, or dependency changes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      const origin = 'https://subscription.example.test';
+
+      Future<void> expectInvalidated(
+        Map<String, dynamic> originalConfig,
+        Map<String, dynamic> changedConfig,
+        String reason,
+      ) async {
+        await prefs.clear();
+        final notifier = SelectedProxyByProfileNotifier(prefs);
+        final original = parseLocalOutbounds(
+          jsonEncode(originalConfig),
+        ).where((item) => item.tag != 'Beta helper').toList();
+        final changed = parseLocalOutbounds(
+          jsonEncode(changedConfig),
+        ).where((item) => item.tag != 'Beta helper').toList();
+        await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+        expect(notifier.rememberedForOutbounds('profile-a', changed, origin: origin), isNull, reason: reason);
+      }
+
+      await expectInvalidated(
+        _rememberedSelectionConfig(),
+        _rememberedSelectionConfig(betaUuid: '00000000-0000-0000-0000-000000000099'),
+        'the selected outbound credential is part of its security identity',
+      );
+      await expectInvalidated(
+        _rememberedSelectionConfig(),
+        _rememberedSelectionConfig(betaServerName: 'different-beta.example.test'),
+        'the selected TLS identity is part of its security identity',
+      );
+      await expectInvalidated(
+        _rememberedSelectionConfig(betaHelperServer: 'helper-original.example.test'),
+        _rememberedSelectionConfig(betaHelperServer: 'helper-changed.example.test'),
+        'the selected dependency graph is part of its security identity',
+      );
+    });
+
+    test(
+      'remaps renamed runtime wrappers with stable source identity and rejects source changes or ambiguity',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final notifier = SelectedProxyByProfileNotifier(prefs);
+        const origin = 'https://subscription.example.test';
+        final original = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+        await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+
+        final renamed = parseLocalOutbounds(
+          jsonEncode(
+            _rememberedSelectionConfig(betaRuntimeTag: 'Beta renamed', betaSourceTag: 'publisher-beta-renamed'),
+          ),
+        );
+        expect(notifier.rememberedForOutbounds('profile-a', renamed, origin: origin), 'Beta renamed');
+
+        final sourceChanged = parseLocalOutbounds(
+          jsonEncode(_rememberedSelectionConfig(betaSourceId: 'different-stable-source-id')),
+        );
+        expect(notifier.rememberedForOutbounds('profile-a', sourceChanged, origin: origin), isNull);
+
+        final ambiguous = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig(ambiguousBeta: true)));
+        expect(notifier.rememberedForOutbounds('profile-a', ambiguous, origin: origin), isNull);
+      },
+    );
+
+    test('invalidates remembered selection when the imported source list is reordered', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final original = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+      final reordered = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig(reverseSelectableOutbounds: true)));
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+
+      expect(notifier.rememberedForOutbounds('profile-a', reordered, origin: origin), isNull);
+    });
+
+    test('malformed optional continuity on remembered B is ignored in ordinary mode', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final original = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+      final malformed = parseLocalOutbounds(
+        jsonEncode(_rememberedSelectionConfig(betaAuthKey: 'malformed-new-descriptor-key')),
+      );
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+
+      final rememberedTag = notifier.rememberedForOutbounds('profile-a', malformed, origin: origin);
+      expect(rememberedTag, 'Beta');
+      expect(resolveSelectedOutboundTag(['Alpha', 'Beta'], remembered: rememberedTag), 'Beta');
+
+      final coreConfig = jsonEncode({
+        'route': {'final': 'Beta'},
+        'outbounds': [
+          {
+            'type': 'vless',
+            'tag': 'Alpha',
+            'server': 'alpha.example.test',
+            'server_port': 443,
+            'uuid': '00000000-0000-0000-0000-000000000001',
+          },
+          {
+            'type': 'vless',
+            'tag': 'Beta',
+            'server': 'beta.example.test',
+            'server_port': 443,
+            'uuid': '00000000-0000-0000-0000-000000000002',
+          },
+        ],
+      });
+      final malformedMetadata = jsonEncode({
+        'subscription': {
+          'outbound_options': {
+            'publisher-beta': {'continuity': true},
+          },
+        },
+      });
+
+      final plan = await SelectedConnectionPlan.resolve(
+        profileId: 'profile-a',
+        generation: 1,
+        coreConfig: coreConfig,
+        metadataContent: malformedMetadata,
+        selectedTag: rememberedTag!,
+        origin: origin,
+        sourceTag: 'publisher-beta',
+        optionsTag: 'publisher-beta',
+        sourceId: 'stable-beta-id',
+        now: DateTime.utc(2026, 11, 5),
+      );
+
+      expect(plan.isProtected, isFalse);
+      final preparedOutbounds = (jsonDecode(plan.preparedConfig) as Map<String, dynamic>)['outbounds'] as List;
+      expect(preparedOutbounds.any((outbound) => (outbound as Map)['type'] == 'wireguard'), isFalse);
+      expect(preparedOutbounds.any((outbound) => (outbound as Map).containsKey('continuity')), isFalse);
+    });
+
+    test('does not persist or reuse ambiguous imported identity', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final outbounds = parseLocalOutbounds(
+        jsonEncode(_rememberedSelectionConfig(ambiguousBeta: true, xrayBeta: true)),
+      );
+
+      expect(ambiguousSelectionTags(outbounds), contains('Beta'));
+      await notifier.selectForOutbounds('profile-a', 'Beta', outbounds, origin: origin);
+
+      expect(notifier.state, isEmpty);
+      expect(prefs.getString('selected_proxy_by_profile'), '{}');
+      expect(notifier.rememberedForOutbounds('profile-a', outbounds, origin: origin), isNull);
+    });
+
+    test('reloads an externally updated selection through the verified outbound wrapper', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final firstStore = SelectedProxyByProfileNotifier(prefs);
+      final secondStore = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      final outbounds = parseLocalOutbounds(jsonEncode(_rememberedSelectionConfig()));
+
+      await firstStore.selectForOutbounds('profile-a', 'Alpha', outbounds, origin: origin);
+      await secondStore.selectForOutbounds('profile-a', 'Beta', outbounds, origin: origin);
+      expect(firstStore.rememberedForOutbounds('profile-a', outbounds, origin: origin), 'Alpha');
+
+      expect(await firstStore.latestRememberedForOutbounds('profile-a', outbounds, origin: origin), 'Beta');
+    });
+
+    test('reloads an externally updated remembered selection before the latest lookup', () async {
+      SharedPreferences.setMockInitialValues({
+        'selected_proxy_by_profile': jsonEncode({
+          'profile-a': {'tag': 'Alpha', 'fingerprint': 'fingerprint-alpha'},
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+
+      expect(
+        notifier.rememberedTagFor('profile-a', const ['Alpha', 'Beta'], selectionFingerprint: 'fingerprint-alpha'),
+        'Alpha',
+      );
+      await prefs.setString(
+        'selected_proxy_by_profile',
+        jsonEncode({
+          'profile-a': {'tag': 'Beta', 'fingerprint': 'fingerprint-beta'},
+        }),
+      );
+      expect(
+        notifier.rememberedTagFor('profile-a', const ['Alpha', 'Beta'], selectionFingerprint: 'fingerprint-beta'),
+        isNull,
+        reason: 'a normal lookup uses this notifier instance’s cached selection',
+      );
+
+      expect(
+        await notifier.latestRememberedTagFor(
+          'profile-a',
+          const ['Alpha', 'Beta'],
+          selectionFingerprint: 'fingerprint-beta',
+          requireVerifiedIdentity: true,
+        ),
+        'Beta',
+      );
+      expect(
+        notifier.rememberedTagFor('profile-a', const ['Alpha', 'Beta'], selectionFingerprint: 'fingerprint-beta'),
+        'Beta',
+      );
+    });
+
+    test('concurrent stores with a shared profile lease preserve each other’s profile selections', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final root = await Directory.systemTemp.createTemp('remembered-selection-lease-test-');
+      addTearDown(() async {
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+      final paths = ProfilePathResolver(root);
+      final firstStore = SelectedProxyByProfileNotifier(
+        prefs,
+        coordinator: ProfileMutationCoordinator(paths.directory),
+      );
+      final secondStore = SelectedProxyByProfileNotifier(
+        prefs,
+        coordinator: ProfileMutationCoordinator(paths.directory),
+      );
+
+      await Future.wait([
+        firstStore.select(
+          'profile-a',
+          'Beta',
+          availableTags: const ['Alpha', 'Beta'],
+          selectionFingerprint: 'route-fingerprint-a',
+          requireVerifiedIdentity: true,
+        ),
+        secondStore.select(
+          'profile-b',
+          'Gamma',
+          availableTags: const ['Gamma', 'Delta'],
+          selectionFingerprint: 'route-fingerprint-b',
+          requireVerifiedIdentity: true,
+        ),
+      ]);
+
+      final persisted = jsonDecode(prefs.getString('selected_proxy_by_profile')!) as Map<String, dynamic>;
+      expect(persisted.keys.toSet(), {'profile-a', 'profile-b'});
+      expect(
+        await firstStore.latestRememberedTagFor(
+          'profile-a',
+          const ['Alpha', 'Beta'],
+          selectionFingerprint: 'route-fingerprint-a',
+          requireVerifiedIdentity: true,
+        ),
+        'Beta',
+      );
+      expect(
+        await secondStore.latestRememberedTagFor(
+          'profile-b',
+          const ['Gamma', 'Delta'],
+          selectionFingerprint: 'route-fingerprint-b',
+          requireVerifiedIdentity: true,
+        ),
+        'Gamma',
       );
     });
   });

@@ -9,6 +9,7 @@ import android.util.Log
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Persisted, privacy-safe evidence for Android connection admission.
@@ -25,6 +26,11 @@ object ConnectionDiagnostics {
     private const val MAX_LOG_BYTES = 512 * 1024L
     private val safeToken = Regex("^[a-z0-9_]{1,48}$")
     private val attemptSequence = AtomicLong(System.currentTimeMillis() * 1_000L)
+    // Recovery must never grow an unbounded queue behind slow storage or a
+    // pre-existing Binder-backed snapshot. Loss is explicit in the next write.
+    private const val MAX_RECOVERY_WRITES = 128
+    private val pendingRecoveryWrites = AtomicInteger()
+    private val droppedRecoveryWrites = AtomicLong()
     private val writer = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "marten-connection-diagnostics").apply { isDaemon = true }
     }
@@ -44,6 +50,8 @@ object ConnectionDiagnostics {
         category: String = "none",
         networkGeneration: Long = 0L,
         tunGeneration: Long = 0L,
+        step: Long = 0L,
+        captureNetworkSnapshot: Boolean = true,
     ) {
         val safeComponent = component.takeIf(safeToken::matches) ?: "unknown"
         val safeEvent = event.takeIf(safeToken::matches) ?: "unknown"
@@ -56,45 +64,68 @@ object ConnectionDiagnostics {
         val safeDurationMs = maxOf(0L, durationMs)
         val safeNetworkGeneration = maxOf(0L, networkGeneration)
         val safeTunGeneration = maxOf(0L, tunGeneration)
+        val safeStep = maxOf(0L, step)
         val eventTimeMs = System.currentTimeMillis()
         val eventElapsedMs = SystemClock.elapsedRealtime()
         val applicationContext = context.applicationContext
-        writer.execute {
-            runCatching {
-                // ConnectivityManager and Settings are Binder-backed and can
-                // occasionally stall for seconds while Android is publishing
-                // a new VPN Network. Keep both them and file I/O off the
-                // connection admission path. The captured timestamps retain
-                // the actual event time; snapshot_lag_ms makes delayed
-                // sampling explicit without exposing network identity.
-                val network = readNetworkSnapshot(applicationContext)
-                val snapshotLagMs =
-                    (SystemClock.elapsedRealtime() - eventElapsedMs).coerceAtLeast(0L)
-                val line = "MARTEN_CONNECTION_LIFECYCLE time_ms=$eventTimeMs " +
-                    "elapsed_ms=$eventElapsedMs component=$safeComponent event=$safeEvent " +
-                    "request=$safeRequestId outcome=$safeOutcome " +
-                    "generation=$safeGeneration attempt=$safeAttempt " +
-                    "duration_ms=$safeDurationMs stage=$safeStage category=$safeCategory " +
-                    "network_generation=$safeNetworkGeneration " +
-                    "tun_generation=$safeTunGeneration " +
-                    "active_transport=${network.activeTransport} " +
-                    "physical_transport=${network.physicalTransport} " +
-                    "physical_available=${network.physicalAvailable} " +
-                    "physical_validated=${network.physicalValidated} " +
-                    "airplane=${network.airplane} snapshot_lag_ms=$snapshotLagMs"
-                Log.i(TAG, line)
-                val directory = applicationContext.getExternalFilesDir(null) ?: applicationContext.filesDir
-                if (!directory.exists()) directory.mkdirs()
-                val current = File(directory, CURRENT_LOG_NAME)
-                val archived = File(directory, OLD_LOG_NAME)
-                val encoded = "$line\n".toByteArray(Charsets.UTF_8)
-                if (current.exists() && current.length() + encoded.size > MAX_LOG_BYTES) {
-                    rotate(current, archived)
+        if (!captureNetworkSnapshot && pendingRecoveryWrites.incrementAndGet() > MAX_RECOVERY_WRITES) {
+            pendingRecoveryWrites.decrementAndGet()
+            droppedRecoveryWrites.incrementAndGet()
+            return
+        }
+        try {
+            writer.execute {
+                try {
+                    runCatching {
+                        // ConnectivityManager and Settings are Binder-backed and can
+                        // occasionally stall for seconds while Android is publishing
+                        // a new VPN Network. Keep both them and file I/O off the
+                        // connection admission path. The captured timestamps retain
+                        // the actual event time; snapshot_lag_ms makes delayed
+                        // sampling explicit without exposing network identity.
+                        val network = if (captureNetworkSnapshot) {
+                            readNetworkSnapshot(applicationContext)
+                        } else {
+                            NetworkSnapshot("not_sampled", "not_sampled", false, false, false)
+                        }
+                        val snapshotLagMs =
+                            (SystemClock.elapsedRealtime() - eventElapsedMs).coerceAtLeast(0L)
+                        val line = "MARTEN_CONNECTION_LIFECYCLE time_ms=$eventTimeMs " +
+                            "elapsed_ms=$eventElapsedMs component=$safeComponent event=$safeEvent " +
+                            "request=$safeRequestId outcome=$safeOutcome " +
+                            "generation=$safeGeneration attempt=$safeAttempt " +
+                            "duration_ms=$safeDurationMs stage=$safeStage category=$safeCategory " +
+                            "network_generation=$safeNetworkGeneration " +
+                            "tun_generation=$safeTunGeneration " +
+                            "step=$safeStep network_sampled=$captureNetworkSnapshot " +
+                            "trace_dropped=${droppedRecoveryWrites.getAndSet(0L)} " +
+                            "active_transport=${network.activeTransport} " +
+                            "physical_transport=${network.physicalTransport} " +
+                            "physical_available=${network.physicalAvailable} " +
+                            "physical_validated=${network.physicalValidated} " +
+                            "airplane=${network.airplane} snapshot_lag_ms=$snapshotLagMs"
+                        Log.i(TAG, line)
+                        val directory = applicationContext.getExternalFilesDir(null) ?: applicationContext.filesDir
+                        if (!directory.exists()) directory.mkdirs()
+                        val current = File(directory, CURRENT_LOG_NAME)
+                        val archived = File(directory, OLD_LOG_NAME)
+                        val encoded = "$line\n".toByteArray(Charsets.UTF_8)
+                        if (current.exists() && current.length() + encoded.size > MAX_LOG_BYTES) {
+                            rotate(current, archived)
+                        }
+                        current.appendBytes(encoded)
+                    }.onFailure {
+                        // A filesystem exception may include a private device path.
+                        Log.w(TAG, "MARTEN_CONNECTION_LIFECYCLE component=diagnostics event=persist outcome=failed")
+                    }
+                } finally {
+                    if (!captureNetworkSnapshot) pendingRecoveryWrites.decrementAndGet()
                 }
-                current.appendBytes(encoded)
-            }.onFailure {
-                // A filesystem exception may include a private device path.
-                Log.w(TAG, "MARTEN_CONNECTION_LIFECYCLE component=diagnostics event=persist outcome=failed")
+            }
+        } catch (_: Throwable) {
+            if (!captureNetworkSnapshot) {
+                pendingRecoveryWrites.decrementAndGet()
+                droppedRecoveryWrites.incrementAndGet()
             }
         }
     }

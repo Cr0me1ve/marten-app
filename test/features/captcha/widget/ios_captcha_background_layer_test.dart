@@ -33,7 +33,7 @@ void main() {
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () => appTaps++,
-                child: Semantics(container: true, label: 'visible Marten application', child: SizedBox.expand()),
+                child: Semantics(container: true, label: 'visible Marten application', child: const SizedBox.expand()),
               ),
             ),
           ),
@@ -72,6 +72,53 @@ void main() {
     await tester.pump();
     expect(captchaDisposed, isTrue, reason: 'removing the background challenge must tear down its subtree');
   });
+
+  testWidgets('a replacement challenge retires only its old background subtree', (tester) async {
+    var oldChallengeDisposed = false;
+    var oldChallengePaints = 0;
+    var newChallengePaints = 0;
+    var captchaTaps = 0;
+    var appTaps = 0;
+
+    Widget host({required String revision, required VoidCallback onDispose, required ValueChanged<Size> onPaint}) {
+      return MaterialApp(
+        home: Scaffold(
+          body: IosCaptchaBackgroundLayer(
+            captcha: _DisposeProbe(
+              key: ValueKey('challenge-$revision'),
+              onDispose: onDispose,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => captchaTaps++,
+                child: SizedBox.expand(child: CustomPaint(painter: _PaintProbe(onPaint))),
+              ),
+            ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => appTaps++,
+              child: const SizedBox.expand(),
+            ),
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(
+      host(revision: 'old', onDispose: () => oldChallengeDisposed = true, onPaint: (_) => oldChallengePaints++),
+    );
+    await tester.pump();
+    expect(oldChallengePaints, greaterThan(0));
+
+    await tester.pumpWidget(host(revision: 'new', onDispose: () {}, onPaint: (_) => newChallengePaints++));
+    await tester.pump();
+
+    expect(oldChallengeDisposed, isTrue);
+    expect(newChallengePaints, greaterThan(0));
+    await tester.tapAt(tester.getCenter(find.byType(IosCaptchaBackgroundLayer)));
+    expect(appTaps, 1);
+    expect(captchaTaps, 0);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _PaintProbe extends CustomPainter {
@@ -90,7 +137,7 @@ class _PaintProbe extends CustomPainter {
 }
 
 class _DisposeProbe extends StatefulWidget {
-  const _DisposeProbe({required this.onDispose, required this.child});
+  const _DisposeProbe({super.key, required this.onDispose, required this.child});
 
   final VoidCallback onDispose;
   final Widget child;

@@ -13,7 +13,7 @@ import 'package:marten/features/log/overview/logs_overview_notifier.dart';
 import 'package:marten/martencore/init_signal.dart';
 
 void main() {
-  group('LogsOverviewNotifier._addListeners race', () {
+  group('LogsOverviewNotifier repository ownership and snapshots', () {
     test('does not crash when log repository future is still loading', () async {
       final completer = Completer<LogRepository>();
       final container = ProviderContainer(overrides: [logRepositoryProvider.overrideWith((_) => completer.future)]);
@@ -24,7 +24,7 @@ void main() {
         () async {
           expect(() => container.read(logsOverviewNotifierProvider), returnsNormally);
           expect(container.read(logsOverviewNotifierProvider).logs, const AsyncLoading<List<LogEntity>>());
-          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await Future<void>.microtask(() {});
         },
         (error, stackTrace) {
           uncaughtErrors.add(error);
@@ -40,10 +40,6 @@ void main() {
       final completer = Completer<LogRepository>();
       final container = ProviderContainer(overrides: [logRepositoryProvider.overrideWith((_) => completer.future)]);
       final logsArrived = Completer<void>();
-      addTearDown(() {
-        repository.close();
-        container.dispose();
-      });
 
       final uncaughtErrors = <Object?>[];
       await runZonedGuarded(
@@ -55,7 +51,7 @@ void main() {
               logsArrived.complete();
             }
           }, fireImmediately: true);
-          addTearDown(subscription.close);
+          _addNotifierCleanup(container, repository, closeListener: subscription.close);
 
           completer.complete(repository);
           await repository.watchStarted.future.timeout(const Duration(seconds: 3));
@@ -79,6 +75,7 @@ void main() {
       final repository = _TrackingLogRepository();
       final completer = Completer<LogRepository>();
       final uncaughtErrors = <Object?>[];
+      addTearDown(repository.close);
 
       await runZonedGuarded(
         () async {
@@ -88,7 +85,7 @@ void main() {
 
           container.dispose();
           completer.complete(repository);
-          await Future<void>.delayed(const Duration(milliseconds: 120));
+          await Future<void>.delayed(Duration.zero);
         },
         (error, stackTrace) {
           uncaughtErrors.add(error);
@@ -104,18 +101,14 @@ void main() {
       final completer = Completer<LogRepository>();
       final container = ProviderContainer(overrides: [logRepositoryProvider.overrideWith((_) => completer.future)]);
       final subscription = container.listen(logsOverviewNotifierProvider, (_, _) {}, fireImmediately: true);
-      addTearDown(() {
-        repository.close();
-        subscription.close();
-        container.dispose();
-      });
+      _addNotifierCleanup(container, repository, closeListener: subscription.close);
 
       final uncaughtErrors = <Object?>[];
       await runZonedGuarded(
         () async {
           container.read(coreRestartSignalProvider.notifier).restart();
           completer.complete(repository);
-          await Future<void>.delayed(const Duration(milliseconds: 120));
+          await repository.watchStarted.future.timeout(const Duration(seconds: 3));
         },
         (error, stackTrace) {
           uncaughtErrors.add(error);
@@ -130,10 +123,7 @@ void main() {
       final repository = _TrackingLogRepository();
       final completer = Completer<LogRepository>();
       final container = ProviderContainer(overrides: [logRepositoryProvider.overrideWith((_) => completer.future)]);
-      addTearDown(() {
-        repository.close();
-        container.dispose();
-      });
+      _addNotifierCleanup(container, repository);
 
       final uncaughtErrors = <Object?>[];
       await runZonedGuarded(
@@ -141,7 +131,6 @@ void main() {
           expect(() => container.read(logsOverviewNotifierProvider), returnsNormally);
 
           final clearResult = container.read(logsOverviewNotifierProvider.notifier).clear();
-          await Future<void>.delayed(const Duration(milliseconds: 40));
           expect(repository.clearCalls, 0);
 
           completer.complete(repository);
@@ -155,6 +144,50 @@ void main() {
 
       expect(uncaughtErrors, isEmpty);
     });
+
+    test('recovers from a repository failure using the same owned watcher', () async {
+      final repository = _TrackingLogRepository();
+      final completer = Completer<LogRepository>();
+      final container = ProviderContainer(overrides: [logRepositoryProvider.overrideWith((_) => completer.future)]);
+      final failureVisible = Completer<void>();
+      final recovered = Completer<void>();
+      final subscription = container.listen(logsOverviewNotifierProvider, (_, next) {
+        if (next.logs.hasError && !failureVisible.isCompleted) failureVisible.complete();
+        if (next.logs.asData?.value.any((log) => log.message == 'recovered snapshot') == true &&
+            !recovered.isCompleted) {
+          recovered.complete();
+        }
+      }, fireImmediately: true);
+      _addNotifierCleanup(container, repository, closeListener: subscription.close);
+
+      completer.complete(repository);
+      await repository.watchStarted.future.timeout(const Duration(seconds: 3));
+      repository.emitFailure(const LogFailure.unexpected('persisted log read failed'));
+      await failureVisible.future.timeout(const Duration(seconds: 3));
+
+      final failed = container.read(logsOverviewNotifierProvider).logs;
+      expect(failed, isA<AsyncError<List<LogEntity>>>());
+      expect(failed.asError?.error, isA<LogFailure>());
+
+      repository.emit([const LogEntity(message: 'recovered snapshot')]);
+      await recovered.future.timeout(const Duration(seconds: 3));
+
+      final state = container.read(logsOverviewNotifierProvider);
+      expect(state.logs.asData?.value.single.message, 'recovered snapshot');
+      expect(repository.watchCalls, 1, reason: 'recovery remains owned by the current subscription');
+    });
+  });
+}
+
+void _addNotifierCleanup(
+  ProviderContainer container,
+  _TrackingLogRepository repository, {
+  void Function()? closeListener,
+}) {
+  addTearDown(() async {
+    closeListener?.call();
+    container.dispose();
+    await repository.close();
   });
 }
 
@@ -165,14 +198,17 @@ final class _TrackingLogRepository implements LogRepository {
   final Completer<void> watchStarted = Completer<void>();
   int watchCalls = 0;
   int clearCalls = 0;
+  Future<void>? _closeFuture;
 
   void emit(List<LogEntity> logs) {
     _watchLogsController.add(right(logs));
   }
 
-  void close() {
-    _watchLogsController.close();
+  void emitFailure(LogFailure failure) {
+    _watchLogsController.add(left(failure));
   }
+
+  Future<void> close() => _closeFuture ??= _watchLogsController.close();
 
   @override
   TaskEither<LogFailure, Unit> init() => TaskEither.right(unit);

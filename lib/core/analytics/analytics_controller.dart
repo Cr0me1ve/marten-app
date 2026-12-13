@@ -1,13 +1,14 @@
 import 'dart:io';
 
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:marten/core/analytics/analytics_filter.dart';
 import 'package:marten/core/analytics/analytics_logger.dart';
 import 'package:marten/core/analytics/crash_diagnostics.dart';
+import 'package:marten/core/analytics/optional_firebase.dart';
 import 'package:marten/core/network/strict_vpn_egress_gate.dart';
 import 'package:marten/core/preferences/preferences_provider.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/utils/custom_loggers.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -20,10 +21,7 @@ const String enableAnalyticsPrefKey = 'enable_analytics';
 const String strictVpnRouteVerifiedPrefKey = 'strict_vpn_route_verified';
 
 bool readCrashReportingEnabledPreference(SharedPreferences preferences) {
-  // Missing means the user has never opted out. This deliberately applies to
-  // both clean installs and upgrades from the former disabled-by-default
-  // behavior. An explicit false remains authoritative.
-  return preferences.getBool(enableAnalyticsPrefKey) ?? true;
+  return hasCrashReportingConsent(preferences);
 }
 
 @Riverpod(keepAlive: true)
@@ -71,9 +69,11 @@ class AnalyticsController extends _$AnalyticsController with AppLogger {
       state = const AsyncData(false);
       return;
     }
+    if (!hasAcceptedPrivacyDisclosure(_preferences)) return;
     final wasEnabled = readCrashReportingEnabledPreference(_preferences);
     state = const AsyncLoading();
-    if (!await _preferences.setBool(enableAnalyticsPrefKey, true)) {
+    if (!await _preferences.setInt(crashReportingConsentVersionPrefKey, privacyDisclosureVersion) ||
+        !await _preferences.setBool(enableAnalyticsPrefKey, true)) {
       state = AsyncData(wasEnabled);
       return;
     }
@@ -118,7 +118,7 @@ class AnalyticsController extends _$AnalyticsController with AppLogger {
       await _updateAndroidCoreCollection(true);
       await CrashDiagnostics.notePhase('firebase_initializing');
       await strictVpnEgressGate.run('crash reporting initialization', () async {
-        if (Firebase.apps.isEmpty) await Firebase.initializeApp();
+        await initializeOptionalFirebase(_preferences);
       });
       if (!_canInitialize) return;
       await CrashDiagnostics.notePhase('sdk_initializing');

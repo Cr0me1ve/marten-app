@@ -2,16 +2,31 @@ import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/model/failures.dart';
 import 'package:marten/features/settings/model/config_option_failure.dart';
+import 'package:marten/martencore/core_operation_cancellation.dart';
 
 part 'connection_failure.freezed.dart';
 
 const missingProfileConfigFailureMessage = 'marten:profile-config-file-missing';
 const localCoreControlChannelFailureMessage = 'marten:local-core-control-channel-unavailable';
 const networkExtensionUnavailableFailureMessage = 'marten:network-extension-unavailable';
+const protectedRouteUnavailableFailureMessage = 'marten:protected-route-unavailable';
+
+final class MacosVpnComponentUnavailable implements Exception {
+  const MacosVpnComponentUnavailable(this.message);
+
+  final String? message;
+
+  @override
+  String toString() => message ?? 'macOS VPN component is unavailable';
+}
 
 @freezed
 sealed class ConnectionFailure with _$ConnectionFailure, Failure {
   const ConnectionFailure._();
+
+  bool get isCancellation =>
+      this is UnexpectedConnectionFailure &&
+      (this as UnexpectedConnectionFailure).error == coreOperationCancelledMessage;
 
   @With<UnexpectedFailure>()
   const factory ConnectionFailure.unexpected([Object? error, StackTrace? stackTrace]) = UnexpectedConnectionFailure;
@@ -38,6 +53,10 @@ sealed class ConnectionFailure with _$ConnectionFailure, Failure {
   @override
   ({String type, String? message}) present(TranslationsEn t) {
     return switch (this) {
+      InvalidConfig(:final message) when message == protectedRouteUnavailableFailureMessage => (
+        type: t.errors.connection.connectionError,
+        message: t.errors.connection.protectedRouteUnavailableMsg,
+      ),
       UnexpectedConnectionFailure(:final error) when looksLikeSelectedRouteConnectivityError(error) =>
         presentServerUnavailableError(t, message: t.errors.connection.selectedRouteFailedMsg),
       InvalidConfig(:final message) when message == missingProfileConfigFailureMessage => (

@@ -16,12 +16,21 @@ class EnergyProfilePhaseTest {
     @Test
     fun `ordinary windows require identical idle phases and one prior quiet interval`() {
         val idle = EnergyPhaseSnapshot("core:1-2:idle|art:0-0:idle", active = false)
-        assertFalse(energyOrdinaryWindow(null, idle, quietBefore = 10))
-        assertFalse(energyOrdinaryWindow(idle, idle, quietBefore = 0))
-        assertFalse(energyOrdinaryWindow(idle, idle.copy(signature = "core:1-3:idle|art:0-0:idle"), quietBefore = 1))
-        assertFalse(energyOrdinaryWindow(idle, idle.copy(active = true), quietBefore = 2))
-        assertFalse(energyOrdinaryWindow(idle.copy(active = true), idle, quietBefore = 2))
-        assertTrue(energyOrdinaryWindow(idle, idle, quietBefore = 1))
+        val cases = listOf(
+            PhaseWindowCase("first sample has no previous phase", null, idle, quietBefore = 10, expected = false),
+            PhaseWindowCase("no prior quiet interval", idle, idle, quietBefore = 0, expected = false),
+            PhaseWindowCase("phase signature changed", idle, idle.copy(signature = "core:1-3:idle|art:0-0:idle"), quietBefore = 1, expected = false),
+            PhaseWindowCase("current capture is active", idle, idle.copy(active = true), quietBefore = 2, expected = false),
+            PhaseWindowCase("previous capture was active", idle.copy(active = true), idle, quietBefore = 2, expected = false),
+            PhaseWindowCase("same idle phase after one quiet interval", idle, idle, quietBefore = 1, expected = true),
+        )
+        cases.forEach { case ->
+            assertEquals(
+                case.name,
+                case.expected,
+                energyOrdinaryWindow(case.previous, case.current, quietBefore = case.quietBefore),
+            )
+        }
     }
 
     @Test
@@ -125,12 +134,29 @@ class EnergyProfilePhaseTest {
         assertTrue(nativeCompact.contains("callbacks.ThreadStart=thread_start"))
         assertTrue(nativeCompact.contains("SetThreadLocalStorage(thread"))
         assertTrue(nativeProfiler.contains("/proc/self/task/%d/stat"))
-        assertTrue(nativeCompact.contains("current.ticks<=old->second.ticks"))
+        assertTrue(nativeProfiler.contains("/proc/self/task/%d/schedstat"))
+        assertTrue(nativeCompact.contains("counter_files.try_emplace(tid)"))
+        assertTrue(nativeCompact.contains("Counterprevious=file.previous"))
+        assertTrue(nativeCompact.contains("file.previous=current"))
+        assertTrue(nativeCompact.contains("file=counter_files.erase(file)"))
+        assertTrue(nativeCompact.contains("~CounterFile(){if(fd>=0)close(fd);}"))
+        val openCounter = nativeProfiler.substringAfter("bool open_counter").substringBefore("std::string symbol")
+        val openCounterCompact = openCounter.replace(Regex("\\s+"), "")
+        assertTrue(openCounterCompact.indexOf("/proc/self/task/%d/schedstat") >= 0)
+        assertTrue(
+            openCounterCompact.indexOf("/proc/self/task/%d/stat") >
+                openCounterCompact.indexOf("/proc/self/task/%d/schedstat"),
+        )
+        assertTrue(openCounterCompact.contains("read_counter(file,result,true)"))
+        assertTrue(openCounterCompact.contains("close(file.fd)"))
+        assertTrue(nativeCompact.contains("current.ticks<=previous.ticks"))
         assertTrue(nativeProfiler.contains("GetStackTrace(threads[i]"))
         assertTrue(nativeCompact.contains("after.start!=current.start"))
         assertTrue(nativeCompact.contains("kMaxThreads=512"))
         assertTrue(nativeCompact.contains("kMaxFunctions=4096"))
         assertTrue(nativeProfiler.contains("unmapped_thread_observations="))
+        assertTrue(nativeProfiler.contains("schedstat_reads="))
+        assertTrue(nativeProfiler.contains("proc_stat_reads="))
         assertTrue(nativeProfiler.contains("native_unattached=unavailable"))
         assertTrue(decoderCompact.contains("valraw=File(spool,name.removeSuffix(\".ready\")+if(jvmti)\".jvmti\"else\".trace\")"))
         assertTrue(decoderCompact.contains("if(jvmti)decodeJvmtiProfile(raw.readBytes())elsedecodeArtProfile(raw.readBytes())"))
@@ -150,8 +176,11 @@ class EnergyProfilePhaseTest {
 
             val compressed = File(directory, "dart-history.txt.gz")
             val text = GZIPInputStream(compressed.inputStream()).bufferedReader().use { it.readText() }
-            assertTrue(text.contains("segment=1"))
-            assertTrue(text.contains("segment=2"))
+            assertEquals(
+                "append must keep complete history segments in commit order",
+                "MARTEN_PROFILE schema=3 segment=1\nMARTEN_PROFILE schema=3 segment=2\n",
+                text,
+            )
             assertEquals(compressed.length().toString(), File(directory, "dart-history-length.txt").readText())
         } finally {
             directory.deleteRecursively()
@@ -228,4 +257,12 @@ class EnergyProfilePhaseTest {
         check(file.isFile) { "missing production source ${file.path}" }
         return file.readText()
     }
+
+    private data class PhaseWindowCase(
+        val name: String,
+        val previous: EnergyPhaseSnapshot?,
+        val current: EnergyPhaseSnapshot,
+        val quietBefore: Int,
+        val expected: Boolean,
+    )
 }

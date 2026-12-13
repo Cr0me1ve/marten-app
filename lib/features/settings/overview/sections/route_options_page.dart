@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/features/settings/data/config_option_repository.dart';
 import 'package:marten/features/settings/widget/preference_tile.dart';
 import 'package:marten/singbox/model/singbox_config_enum.dart';
+import 'package:marten/utils/platform_utils.dart';
 
 class RouteOptionsPage extends HookConsumerWidget {
   const RouteOptionsPage({super.key});
@@ -14,6 +16,21 @@ class RouteOptionsPage extends HookConsumerWidget {
       appBar: AppBar(title: Text(t.pages.settings.routing.title)),
       body: ListView(
         children: [
+          if (PlatformUtils.isWindows)
+            ListTile(
+              leading: const Icon(Icons.apps_rounded),
+              title: Text(t.pages.settings.routing.windowsApps.title),
+              subtitle: Text(t.pages.settings.routing.windowsApps.summary),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => context.goNamed('windowsAppBypass'),
+            ),
+          ListTile(
+            leading: const Icon(Icons.call_split_rounded),
+            title: Text(t.pages.settings.routing.destinationBypass.title),
+            subtitle: Text(t.pages.settings.routing.destinationBypass.summary),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => context.goNamed('destinationBypass'),
+          ),
           ChoicePreferenceWidget(
             title: t.pages.settings.routing.balancerStrategy.title,
             icon: Icons.balance_rounded,

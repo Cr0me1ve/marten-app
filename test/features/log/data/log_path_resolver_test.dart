@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -271,12 +272,12 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       await File(
         '${profiles.path}/core-report-peak.txt',
       ).writeAsString('CORE_CPU peak_window=true access_token=peak-secret\n');
-      final historyPart1 = GZipEncoder().encode(
+      final historyPart1 = const GZipEncoder().encode(
         'MARTEN_PROFILE schema=3 process=core segment=1 continuous=true\n'.codeUnits,
-      )!;
-      final historyPart2 = GZipEncoder().encode(
+      );
+      final historyPart2 = const GZipEncoder().encode(
         'MARTEN_PROFILE schema=3 process=core segment=2 continuous=true\n'.codeUnits,
-      )!;
+      );
       await File('${profiles.path}/core-history.txt.gz').writeAsBytes([...historyPart1, ...historyPart2]);
       await File(
         '${profiles.path}/core-history-status.txt',
@@ -341,7 +342,7 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       );
       expect(entries['profiles/core-cpu-0.pprof']!.content, [0x1f, 0x8b, 0x08, 0x00]);
       final historyBytes = entries['profiles/core-history.txt.gz']!.content as List<int>;
-      final history = String.fromCharCodes(GZipDecoder().decodeBytes(historyBytes));
+      final history = String.fromCharCodes(const GZipDecoder().decodeBytes(historyBytes));
       expect(history, contains('segment=1'));
       expect(history, contains('segment=2'));
       expect(
@@ -380,6 +381,42 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       }
     });
 
+    test('preserves concatenated gzip history when an 8192-byte chunk splits a member trailer', () async {
+      final snapshot = File('${tempDir.path}/snapshot.txt')..writeAsStringSync('safe log snapshot\n');
+      final profiles = Directory('${tempDir.path}/energy-profiles-v3')..createSync();
+      const firstMarker = 'CORE_RECORDING schema=3 marker=boundary-first';
+      final firstText = '$firstMarker ${'a' * (8172 - firstMarker.length - 1)}\n';
+      final firstMember = GZipCodec(level: 0).encode(utf8.encode(firstText));
+      const startLine = 'CORE_RECORDING schema=3 marker=boundary-start';
+      const secretLine = 'CORE_RECORDING schema=3 access_token=private-boundary-token';
+      const endLine = 'CORE_RECORDING schema=3 marker=boundary-end';
+      final secondText = '$startLine\n$secretLine\n${'payload=1 ' * 1050}\n$endLine\n';
+      final secondMember = GZipCodec(level: 0).encode(utf8.encode(secondText));
+      expect(utf8.encode(firstText), hasLength(8173));
+      expect(firstMember, hasLength(8196));
+      expect(firstMember.length - 8192, 4, reason: 'the next chunk begins in the first member trailer');
+      expect(secondMember.length, greaterThan(8192));
+      final compressedHistory = [...firstMember, ...secondMember];
+      await File('${profiles.path}/core-history.txt.gz').writeAsBytes(compressedHistory);
+
+      final bundle = await resolver.prepareDiagnosticBundle(snapshot);
+      final archive = ZipDecoder().decodeBytes(await bundle.readAsBytes());
+      final entries = {for (final entry in archive.files) entry.name: entry};
+      expect(entries.keys, contains('profiles/core-history.txt.gz'));
+      final exportedHistory = const GZipDecoder().decodeBytes(
+        entries['profiles/core-history.txt.gz']!.content as List<int>,
+      );
+      final text = utf8.decode(exportedHistory);
+      final report = utf8.decode(entries['profiling-report.txt']!.content as List<int>);
+
+      expect(text, contains(firstMarker));
+      expect(text, contains(startLine));
+      expect(text, contains(endLine));
+      expect(text, isNot(contains('private-boundary-token')));
+      expect(report, isNot(contains('private-boundary-token')));
+      expect(report, isNot(contains('HISTORY outcome=unavailable source=core')));
+    });
+
     test(
       'streams large concatenated history members through redaction into the diagnostic ZIP',
       () async {
@@ -394,9 +431,9 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
         final fillerLine = 'CORE_RECORDING schema=3 metric=${'value=1 ' * 7500}';
         expect(fillerLine.length, lessThan(64 * 1024));
         final fillerText = '${List<String>.filled(fillerRowsPerMember, fillerLine).join('\n')}\n';
-        final fillerMember = GZipEncoder().encode(fillerText.codeUnits)!;
-        final startMember = GZipEncoder().encode('$startLine\n$secretLine\n'.codeUnits)!;
-        final endMember = GZipEncoder().encode('$endLine\n'.codeUnits)!;
+        final fillerMember = const GZipEncoder().encode(fillerText.codeUnits);
+        final startMember = const GZipEncoder().encode('$startLine\n$secretLine\n'.codeUnits);
+        final endMember = const GZipEncoder().encode('$endLine\n'.codeUnits);
         var inputDecodedBytes = startLine.length + secretLine.length + endLine.length + 3;
         inputDecodedBytes += fillerText.length * fillerMembers;
         history.add(startMember);
@@ -435,19 +472,29 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       final snapshot = File('${tempDir.path}/snapshot.txt')..writeAsStringSync('safe log snapshot\n');
       final profiles = Directory('${tempDir.path}/energy-profiles-v3')..createSync();
       const privateToken = 'private-overlong-history-token';
-      final cases = <(String, List<int>)>[
-        ('invalid_history', [0x1f, 0x8b, 0x08, 0x00, 0xff]),
-        ('line_size_limit', GZipEncoder().encode(('x' * (64 * 1024 + 1) + ' access_token=$privateToken').codeUnits)!),
+      final completeTrailerCase = GZipCodec(
+        level: 0,
+      ).encode(utf8.encode('CORE_RECORDING schema=3 segment=truncated-trailer\n'));
+      final validLengthTruncatedTrailer = completeTrailerCase.sublist(0, completeTrailerCase.length - 1);
+      expect(validLengthTruncatedTrailer.length, greaterThanOrEqualTo(18));
+      final cases = <(String, String, List<int>)>[
+        ('short malformed header', 'invalid_history', [0x1f, 0x8b, 0x08, 0x00, 0xff]),
+        ('gzip with a truncated trailer but valid minimum length', 'invalid_history', validLengthTruncatedTrailer),
+        (
+          'overlong profile line',
+          'line_size_limit',
+          const GZipEncoder().encode(('x' * (64 * 1024 + 1) + ' access_token=$privateToken').codeUnits),
+        ),
       ];
 
-      for (final (category, compressed) in cases) {
+      for (final (caseName, category, compressed) in cases) {
         await File('${profiles.path}/core-history.txt.gz').writeAsBytes(compressed);
         final bundle = await resolver.prepareDiagnosticBundle(snapshot);
         final archive = ZipDecoder().decodeBytes(await bundle.readAsBytes());
         final entries = {for (final entry in archive.files) entry.name: entry};
         final report = String.fromCharCodes(entries['profiling-report.txt']!.content as List<int>);
 
-        expect(entries.containsKey('profiles/core-history.txt.gz'), isFalse, reason: category);
+        expect(entries.containsKey('profiles/core-history.txt.gz'), isFalse, reason: '$caseName: $category');
         expect(report, contains('HISTORY outcome=unavailable source=core category=$category'));
         expect(report, isNot(contains(privateToken)));
       }
@@ -457,7 +504,7 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       final snapshot = File('${tempDir.path}/snapshot.txt')..writeAsStringSync('safe log snapshot\n');
       final profiles = Directory('${tempDir.path}/energy-profiles-v3')..createSync();
       final historyFile = File('${profiles.path}/core-history.txt.gz');
-      final compressed = GZipEncoder().encode('CORE_RECORDING schema=3 segment=1\n'.codeUnits)!;
+      final compressed = const GZipEncoder().encode('CORE_RECORDING schema=3 segment=1\n'.codeUnits);
       await historyFile.writeAsBytes(compressed);
       await File('${profiles.path}/core-history-length.txt').writeAsString('${compressed.length + 1}');
 
@@ -469,6 +516,32 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       expect(bundle.existsSync(), isTrue);
       expect(entries.containsKey('profiles/core-history.txt.gz'), isFalse);
       expect(report, contains('HISTORY outcome=unavailable source=core category=snapshot_changed'));
+    });
+
+    test('exports only complete history through the producer committed snapshot boundary', () async {
+      final snapshot = File('${tempDir.path}/snapshot.txt')..writeAsStringSync('safe log snapshot\n');
+      final profiles = Directory('${tempDir.path}/energy-profiles-v3')..createSync();
+      final committedMember = const GZipEncoder().encode('CORE_RECORDING schema=3 segment=committed\n'.codeUnits);
+      final appendedMember = const GZipEncoder().encode(
+        'CORE_RECORDING schema=3 access_token=uncommitted-private-secret\n'.codeUnits,
+      );
+      final historyFile = File('${profiles.path}/core-history.txt.gz')
+        ..writeAsBytesSync([...committedMember, ...appendedMember]);
+      await File('${profiles.path}/core-history-length.txt').writeAsString('${committedMember.length}');
+
+      final bundle = await resolver.prepareDiagnosticBundle(snapshot);
+      final archive = ZipDecoder().decodeBytes(await bundle.readAsBytes());
+      final historyBytes =
+          archive.files.singleWhere((entry) => entry.name == 'profiles/core-history.txt.gz').content as List<int>;
+      final history = utf8.decode(gzip.decode(historyBytes));
+      final report = utf8.decode(
+        archive.files.singleWhere((entry) => entry.name == 'profiling-report.txt').content as List<int>,
+      );
+
+      expect(await historyFile.length(), committedMember.length + appendedMember.length);
+      expect(history, 'CORE_RECORDING schema=3 segment=committed\n');
+      expect(history, isNot(contains('uncommitted-private-secret')));
+      expect(report, isNot(contains('HISTORY outcome=unavailable source=core')));
     });
 
     test('profiling report view reads statuses and only the newest bounded report per source', () async {
@@ -487,6 +560,8 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       final currentDart = File('${profiles.path}/dart-report-5.txt');
       await olderCore.writeAsString('old core function\n');
       await newestCore.writeAsString('$profilingIdentityReport client_secret=report-secret\n');
+      final oversizedNewerCore = File('${profiles.path}/core-report-2.txt')
+        ..writeAsStringSync('oversized newer report must not replace last good\n${'x' * (256 * 1024)}');
       await File('${profiles.path}/core-report-peak.txt').writeAsString('core peak profile\n');
       await oldArt.writeAsString('ART profile function\n');
       await File('${profiles.path}/art-report-peak.txt').writeAsString('ART peak profile\n');
@@ -499,8 +574,9 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       final energyFiles = resolver.energyDiagnosticFiles();
       await energyFiles[6].writeAsString('MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5\n');
       await energyFiles[7].writeAsString('MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=7\n');
-      await olderCore.setLastModified(DateTime.utc(2026, 1, 1));
+      await olderCore.setLastModified(DateTime.utc(2026));
       await newestCore.setLastModified(DateTime.utc(2026, 1, 2));
+      await oversizedNewerCore.setLastModified(DateTime.utc(2026, 1, 3));
 
       final report = await resolver.readProfilingReport();
 
@@ -518,6 +594,7 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
       expectSanitizedProfilingIdentities(report);
       expect(report, contains('core peak profile'));
       expect(report, isNot(contains('old core function')));
+      expect(report, isNot(contains('oversized newer report must not replace last good')));
       expect(report, contains('ART profile function'));
       expect(report, contains('ART peak profile'));
       expect(report, contains('Dart profile function'));
@@ -557,11 +634,11 @@ MARTEN_PROFILER_WORK schema=3 outcome=complete cpu_ms=5 loopback_rx_bytes=2048 l
 }
 
 class _HistoryInspectionSink implements Sink<List<int>> {
-  var decodedBytes = 0;
-  var sawStart = false;
-  var sawEnd = false;
-  var sawPrivateToken = false;
-  var _tail = '';
+  int decodedBytes = 0;
+  bool sawStart = false;
+  bool sawEnd = false;
+  bool sawPrivateToken = false;
+  String _tail = '';
 
   @override
   void add(List<int> data) {

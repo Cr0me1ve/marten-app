@@ -2,44 +2,39 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marten/features/profile/data/profile_path_resolver.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
-  test('iOS canonical profiles use durable storage while parser scratch stays in cache', () async {
-    final root = await Directory.systemTemp.createTemp('marten-profile-paths-');
-    addTearDown(() => root.delete(recursive: true));
-    final base = Directory('${root.path}/shared');
-    final working = Directory('${root.path}/shared/Library/Caches/Working');
-    final directories = (baseDir: base, workingDir: working, tempDir: working);
+  for (final isIOS in [true, false]) {
+    test('${isIOS ? 'iOS' : 'non-iOS'} profiles keep canonical and scratch files in their assigned roots', () async {
+      final root = await Directory.systemTemp.createTemp('marten-profile-paths-');
+      addTearDown(() async {
+        if (await root.exists()) await root.delete(recursive: true);
+      });
 
-    final paths = ProfilePathResolver.forDirectories(directories, isIOS: true);
+      final base = Directory(p.join(root.path, 'shared-container'));
+      final working = Directory(p.join(root.path, 'cache', 'Working'));
+      final unusedTemp = Directory(p.join(root.path, 'cache', 'Temporary'));
+      final directories = (baseDir: base, workingDir: working, tempDir: unusedTemp);
+      final resolver = ProfilePathResolver.forDirectories(directories, isIOS: isIOS);
+      const profileId = 'profile-42';
+      final canonicalRoot = isIOS
+          ? p.join(base.path, 'Library', 'Application Support', 'Marten', 'configs')
+          : p.join(working.path, 'configs');
+      final scratchRoot = p.join(working.path, 'configs');
 
-    expect(paths.directory.path, '${base.path}/Library/Application Support/Marten/configs');
-    expect(paths.file('profile-id').path, '${base.path}/Library/Application Support/Marten/configs/profile-id.json');
-    final firstScratch = paths.tempFile('profile-id').path;
-    final secondScratch = paths.tempFile('profile-id').path;
-    expect(firstScratch, startsWith('${working.path}/configs/profile-id.'));
-    expect(firstScratch, endsWith('.tmp.json'));
-    expect(secondScratch, startsWith('${working.path}/configs/profile-id.'));
-    expect(secondScratch, endsWith('.tmp.json'));
-    expect(firstScratch, isNot(secondScratch), reason: 'concurrent imports need independent scratch files');
-  });
+      expect(resolver.directory.path, canonicalRoot);
+      expect(resolver.file(profileId).path, p.join(canonicalRoot, '$profileId.json'));
+      expect(resolver.backupFile(profileId).path, '${p.join(canonicalRoot, '$profileId.json')}.last-good');
 
-  test('non-iOS profile and scratch paths remain under the working directory', () async {
-    final root = await Directory.systemTemp.createTemp('marten-profile-paths-');
-    addTearDown(() => root.delete(recursive: true));
-    final base = Directory('${root.path}/base');
-    final working = Directory('${root.path}/working');
-    final directories = (baseDir: base, workingDir: working, tempDir: working);
-
-    final paths = ProfilePathResolver.forDirectories(directories, isIOS: false);
-
-    expect(paths.directory.path, '${working.path}/configs');
-    final firstScratch = paths.tempFile('profile-id').path;
-    final secondScratch = paths.tempFile('profile-id').path;
-    expect(firstScratch, startsWith('${working.path}/configs/profile-id.'));
-    expect(firstScratch, endsWith('.tmp.json'));
-    expect(secondScratch, startsWith('${working.path}/configs/profile-id.'));
-    expect(secondScratch, endsWith('.tmp.json'));
-    expect(firstScratch, isNot(secondScratch), reason: 'concurrent imports need independent scratch files');
-  });
+      final scratchFiles = [resolver.tempFile(profileId), resolver.tempFile(profileId)];
+      expect(scratchFiles.map((file) => p.dirname(file.path)), orderedEquals([scratchRoot, scratchRoot]));
+      expect(
+        scratchFiles.map((file) => p.basename(file.path)),
+        everyElement(matches(RegExp(r'^profile-42\.[0-9a-f-]{36}\.tmp\.json$'))),
+      );
+      expect(scratchFiles[0].path, isNot(scratchFiles[1].path));
+      expect(scratchFiles.any((file) => file.path == resolver.file(profileId).path), isFalse);
+    });
+  }
 }

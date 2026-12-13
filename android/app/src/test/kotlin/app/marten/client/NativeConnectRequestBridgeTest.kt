@@ -22,6 +22,8 @@ class NativeConnectRequestBridgeTest {
     @Before
     fun resetBridge() {
         resetBridgeState()
+        flushMainLooper()
+        resetBridgeState()
         resetTerminalSessionForTest()
         // Existing bridge tests model a visible, resumed Activity unless the
         // individual case explicitly transitions presentation to stopped.
@@ -30,6 +32,8 @@ class NativeConnectRequestBridgeTest {
 
     @After
     fun clearBridge() {
+        resetBridgeState()
+        flushMainLooper()
         resetBridgeState()
         resetTerminalSessionForTest()
     }
@@ -40,9 +44,7 @@ class NativeConnectRequestBridgeTest {
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(originalListener)
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 42L))
-        flushMainLooper()
-        val handoffId = originalListener.handoffIds.single()
+        val handoffId = requestHandoff(originalListener, "quick_settings", 42L)
         dispatchPendingAgainForTest()
         assertEquals("the same EventChannel listener must not receive an unacknowledged handoff twice", 1, originalListener.handoffIds.size)
 
@@ -72,9 +74,7 @@ class NativeConnectRequestBridgeTest {
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(failingListener)
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("shortcut", 7L))
-        flushMainLooper()
-        val handoffId = failingListener.handoffIds.single()
+        val handoffId = requestHandoff(failingListener, "shortcut", 7L)
 
         val retryListener = RecordingSink()
         NativeConnectRequestBridge.onListen(retryListener)
@@ -111,11 +111,7 @@ class NativeConnectRequestBridgeTest {
         NativeConnectRequestBridge.onForegroundPresentationStopped()
         assertFalse(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 82L))
         NativeConnectRequestBridge.onForegroundPresentationStarted()
-        assertTrue(
-            "a resumed visible presentation must regain the strict-egress Flutter handoff",
-            NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 83L),
-        )
-        flushMainLooper()
+        requestHandoff(listener, "quick_settings", 83L)
         assertEquals(
             "only the post-resume Quick Settings request may reach the live EventSink",
             1,
@@ -129,13 +125,9 @@ class NativeConnectRequestBridgeTest {
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(listener)
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("notification", 1L))
-        flushMainLooper()
-        val staleHandoffId = listener.handoffIds.single()
+        val staleHandoffId = requestHandoff(listener, "notification", 1L)
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("notification", 2L))
-        flushMainLooper()
-        val currentHandoffId = listener.handoffIds.last()
+        val currentHandoffId = requestHandoff(listener, "notification", 2L)
         assertFalse(
             "an old Dart ack_satisfied must not retire the replacement pending request",
             NativeConnectRequestBridge.acknowledgeSatisfiedFlutterConnect(staleHandoffId),
@@ -153,9 +145,7 @@ class NativeConnectRequestBridgeTest {
         val listener = RecordingSink()
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(listener)
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 61L))
-        flushMainLooper()
-        val handoffId = listener.handoffIds.single()
+        val handoffId = requestHandoff(listener, "quick_settings", 61L)
 
         assertEquals(
             "a retained Flutter Connected frame cannot satisfy a service-owned Stopped handoff",
@@ -178,24 +168,16 @@ class NativeConnectRequestBridgeTest {
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(listener)
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 71L))
-        flushMainLooper()
-        val startedHandoffId = listener.handoffIds.single()
+        val startedHandoffId = requestHandoff(listener, "quick_settings", 71L)
         assertEquals("satisfied", NativeConnectRequestBridge.resolveSatisfiedFlutterConnect(startedHandoffId, Status.Started))
         assertEquals("a completed id cannot be acknowledged twice", "cancelled", NativeConnectRequestBridge.resolveSatisfiedFlutterConnect(startedHandoffId, Status.Started))
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 72L))
-        flushMainLooper()
-        val startingHandoffId = listener.handoffIds.last()
+        val startingHandoffId = requestHandoff(listener, "quick_settings", 72L)
         assertEquals("satisfied", NativeConnectRequestBridge.resolveSatisfiedFlutterConnect(startingHandoffId, Status.Starting))
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 73L))
-        flushMainLooper()
-        val cancelledHandoffId = listener.handoffIds.last()
+        val cancelledHandoffId = requestHandoff(listener, "quick_settings", 73L)
         NativeConnectRequestBridge.cancelPendingFlutterConnect()
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 74L))
-        flushMainLooper()
-        val replacementHandoffId = listener.handoffIds.last()
+        val replacementHandoffId = requestHandoff(listener, "quick_settings", 74L)
 
         assertEquals(
             "a cancelled exact id cannot satisfy or remove a newer request",
@@ -249,9 +231,7 @@ class NativeConnectRequestBridgeTest {
         val originalListener = RecordingSink()
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(originalListener)
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 1L))
-        flushMainLooper()
-        val cancelledHandoffId = originalListener.handoffIds.single()
+        val cancelledHandoffId = requestHandoff(originalListener, "quick_settings", 1L)
 
         val terminalClaim = NativeConnectRequestBridge.cancelPendingFlutterConnect()
         assertEquals(cancelledHandoffId, terminalClaim.cancelledHandoffId)
@@ -269,9 +249,7 @@ class NativeConnectRequestBridgeTest {
             NativeConnectRequestBridge.acknowledgeSatisfiedFlutterConnect(cancelledHandoffId),
         )
 
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 2L))
-        flushMainLooper()
-        val freshHandoffId = replacementListener.handoffIds.single()
+        val freshHandoffId = requestHandoff(replacementListener, "quick_settings", 2L)
         assertTrue("a later explicit Connect must receive a fresh exact handoff", freshHandoffId > cancelledHandoffId)
         assertTrue(NativeConnectRequestBridge.acknowledgeSatisfiedFlutterConnect(freshHandoffId))
     }
@@ -281,9 +259,10 @@ class NativeConnectRequestBridgeTest {
         val listener = RecordingSink()
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(listener)
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("shortcut", 9L))
-        flushMainLooper()
-        val handoffId = listener.handoffIds.single()
+        val handoffId = requestHandoff(listener, "shortcut", 9L)
+
+        assertEquals("zero is not a native handoff identifier", null, NativeConnectRequestBridge.claimFlutterConnect(0L))
+        assertEquals("negative values cannot claim the live handoff", null, NativeConnectRequestBridge.claimFlutterConnect(-1L))
 
         val firstLease = NativeConnectRequestBridge.claimFlutterConnect(handoffId)
         val repeatedLease = NativeConnectRequestBridge.claimFlutterConnect(handoffId)
@@ -308,9 +287,7 @@ class NativeConnectRequestBridgeTest {
         val listener = RecordingSink()
         NativeConnectRequestBridge.onEngineAttached()
         NativeConnectRequestBridge.onListen(listener)
-        assertTrue(NativeConnectRequestBridge.requestFlutterConnect("quick_settings", 11L))
-        flushMainLooper()
-        val handoffId = listener.handoffIds.single()
+        val handoffId = requestHandoff(listener, "quick_settings", 11L)
         val lease = NativeConnectRequestBridge.claimFlutterConnect(handoffId)
         assertTrue(lease != null && ServiceLifecycleOwnership.isExplicitStartLeaseCurrent(lease))
 
@@ -595,6 +572,21 @@ class NativeConnectRequestBridgeTest {
 
     private fun flushMainLooper() {
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun requestHandoff(listener: RecordingSink, source: String, requestId: Long): Long {
+        val deliveredBeforeRequest = listener.handoffIds.size
+        assertTrue(
+            "a foreground, listening Flutter presentation accepts the explicit native gesture",
+            NativeConnectRequestBridge.requestFlutterConnect(source, requestId),
+        )
+        flushMainLooper()
+        assertEquals(
+            "each newly accepted handoff is delivered exactly once after draining the main looper",
+            deliveredBeforeRequest + 1,
+            listener.handoffIds.size,
+        )
+        return listener.handoffIds.last()
     }
 
     private fun dispatchPendingAgainForTest() {
