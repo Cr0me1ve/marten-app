@@ -729,19 +729,32 @@ void main() {
     test('restart settles restart transport shutdown by waiting for runtime start before success', () {
       final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
       final restartBlock = _extractFunctionBlock(source, 'TaskEither<String, Unit> restart(');
+      final recoveryBlock = _extractFunctionBlock(
+        source,
+        'Future<Either<String, Unit>> _recoverPreparedAndroidRestart(',
+      );
       expect(restartBlock, isNotEmpty);
+      expect(recoveryBlock, isNotEmpty);
 
       final nativeRecoveryPath = restartBlock.indexOf('isIncompleteCoreStopError(e)');
-      final nativeRecovery = restartBlock.indexOf('await core.recoverFlutterRestart(restartToken)', nativeRecoveryPath);
-      final nativeSuccessSignal = restartBlock.indexOf(
+      final nativeRecoveryCall = restartBlock.indexOf(
+        'return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);',
+        nativeRecoveryPath,
+      );
+      final nativeRecovery = recoveryBlock.indexOf('await core.recoverFlutterRestart(token)');
+      final nativeSuccessSignal = recoveryBlock.indexOf(
         'coreRestartSignalProvider.notifier).restart();',
         nativeRecovery,
       );
-      final nativeSuccessReturn = restartBlock.indexOf('return right(unit);', nativeSuccessSignal);
-      final nativeFailureCancellation = restartBlock.indexOf(
+      final nativeSuccessReturn = recoveryBlock.indexOf('return right(unit);', nativeSuccessSignal);
+      final nativeFailureCancellation = recoveryBlock.indexOf(
         'return left(coreOperationCancelledMessage);',
         nativeSuccessReturn,
       );
+      final refreshPath = restartBlock.indexOf(
+        'if (recoverAndroidRefresh) return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);',
+      );
+      final prepare = restartBlock.indexOf('core.prepareFlutterRestart(restartToken, path, name, disableMemoryLimit)');
       final shutdownPath = restartBlock.indexOf('_isExpectedRestartTransportShutdown(e)');
       final waitForShutdownRestart = restartBlock.indexOf('await _waitForRestartedBackgroundCore()', shutdownPath);
       final shutdownSuccessSignal = restartBlock.indexOf(
@@ -761,15 +774,30 @@ void main() {
       final timeoutWait = restartBlock.indexOf('connection timed out while restarting core');
 
       expect(nativeRecoveryPath, isNonNegative);
-      expect(nativeRecovery, greaterThan(nativeRecoveryPath));
+      expect(nativeRecoveryCall, greaterThan(nativeRecoveryPath));
+      expect(nativeRecovery, isNonNegative);
       expect(nativeSuccessSignal, greaterThan(nativeRecovery));
       expect(nativeSuccessReturn, greaterThan(nativeSuccessSignal));
       expect(nativeFailureCancellation, greaterThan(nativeSuccessReturn));
       expect(
         restartBlock.substring(nativeRecoveryPath, shutdownPath),
-        contains('return left(coreOperationCancelledMessage);'),
+        contains('return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);'),
         reason:
-            'native recovery failure or a superseding Stop must return cancellation without Flutter terminal cleanup',
+            'the incomplete-stop branch must transfer the same restart lease to the shared native recovery helper',
+      );
+      expect(
+        recoveryBlock,
+        contains('return left(coreOperationCancelledMessage);'),
+        reason: 'native recovery failure or a superseding Stop must return cancellation without Flutter terminal cleanup',
+      );
+      expect(prepare, isNonNegative);
+      expect(refreshPath, greaterThan(prepare));
+      final grpcRestart = restartBlock.indexOf('core.backgroundControlClient.restart(');
+      expect(refreshPath, lessThan(grpcRestart));
+      expect(
+        restartBlock.substring(refreshPath, grpcRestart),
+        contains('return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);'),
+        reason: 'Android refresh must transfer the already staged exact config before any gRPC restart request',
       );
       expect(shutdownPath, isNonNegative);
       expect(waitForShutdownRestart, greaterThan(shutdownPath));

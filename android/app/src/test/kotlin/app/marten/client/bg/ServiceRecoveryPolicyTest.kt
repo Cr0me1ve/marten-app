@@ -1785,6 +1785,12 @@ class ServiceRecoveryPolicyTest {
 
     @Test
     fun `core recovery retry delay is exponential and capped to preserve battery`() {
+        assertEquals(
+            "the retry cadence starts at two seconds, doubles through thirty-two seconds, then caps at one minute",
+            listOf(2_000L, 4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 60_000L, 60_000L),
+            (1..8).map(::coreRecoveryRetryDelayMs),
+        )
+
         val cases = listOf(
             -1 to 2_000L,
             0 to 2_000L,
@@ -1803,6 +1809,82 @@ class ServiceRecoveryPolicyTest {
         val delays = (0..40).map(::coreRecoveryRetryDelayMs)
         assertTrue("retry cadence must never shrink as failures accumulate", delays.zipWithNext().all { (before, after) -> after >= before })
         assertTrue("retry cadence must stay below the one-minute cap", delays.all { it <= 60_000L })
+    }
+
+    @Test
+    fun `verified VPN failures keep two-second retries for the first sixty online seconds`() {
+        val policy = VerifiedVpnRetryDelay()
+        val onlineStartedAtMs = 10_000L
+
+        for (failure in 1..29) {
+            assertEquals(
+                "failure=$failure before the sixty-second boundary",
+                2_000L,
+                policy.afterFailure(
+                    onlineStartedAtMs = onlineStartedAtMs,
+                    nowMs = onlineStartedAtMs + failure * 2_000L,
+                ),
+            )
+        }
+
+        assertEquals(
+            "the first failure at sixty continuous online seconds starts the longer ramp",
+            4_000L,
+            policy.afterFailure(
+                onlineStartedAtMs = onlineStartedAtMs,
+                nowMs = onlineStartedAtMs + 60_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun `verified VPN retry ramp doubles after sixty online seconds and caps at one minute`() {
+        val policy = VerifiedVpnRetryDelay()
+        val onlineStartedAtMs = 100_000L
+        var nowMs = onlineStartedAtMs + 60_000L
+        val expectedDelays = listOf(4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 60_000L, 60_000L)
+
+        for (expectedDelayMs in expectedDelays) {
+            assertEquals(
+                "nowMs=$nowMs",
+                expectedDelayMs,
+                policy.afterFailure(onlineStartedAtMs = onlineStartedAtMs, nowMs = nowMs),
+            )
+            nowMs += expectedDelayMs
+        }
+    }
+
+    @Test
+    fun `new verified VPN online window resets the retry ramp`() {
+        val policy = VerifiedVpnRetryDelay()
+        val firstOnlineStartedAtMs = 200_000L
+        var nowMs = firstOnlineStartedAtMs + 60_000L
+        for (expectedDelayMs in listOf(4_000L, 8_000L, 16_000L, 32_000L, 60_000L)) {
+            assertEquals(
+                expectedDelayMs,
+                policy.afterFailure(onlineStartedAtMs = firstOnlineStartedAtMs, nowMs = nowMs),
+            )
+            nowMs += expectedDelayMs
+        }
+
+        val newOnlineStartedAtMs = 500_000L
+        for (failure in 1..29) {
+            assertEquals(
+                "failure=$failure in the new online window",
+                2_000L,
+                policy.afterFailure(
+                    onlineStartedAtMs = newOnlineStartedAtMs,
+                    nowMs = newOnlineStartedAtMs + failure * 2_000L,
+                ),
+            )
+        }
+        assertEquals(
+            4_000L,
+            policy.afterFailure(
+                onlineStartedAtMs = newOnlineStartedAtMs,
+                nowMs = newOnlineStartedAtMs + 60_000L,
+            ),
+        )
     }
 
     @Test
@@ -2067,6 +2149,17 @@ class ServiceRecoveryPolicyTest {
             ),
         )
         assertFalse(
+            "a session with a verified VPN must keep recovering after the bounded startup deadline",
+            shouldTerminateExpiredCoreRecovery(
+                recoveryInProgress = true,
+                userSessionActive = true,
+                underlyingNetworkAvailable = true,
+                elapsedMs = Long.MAX_VALUE,
+                timeoutMs = 1_000L,
+                continueUntilStopped = true,
+            ),
+        )
+        assertFalse(
             shouldTerminateExpiredCoreRecovery(
                 recoveryInProgress = false,
                 userSessionActive = true,
@@ -2254,6 +2347,73 @@ class ServiceRecoveryPolicyTest {
                 cancelAdmissionRetry.contains("coreRecoveryAdmissionRetryNetworkGeneration = null") &&
                 cancelAdmissionRetry.indexOf("coreRecoveryAdmissionRetryNetworkGeneration = null") <
                 cancelAdmissionRetry.indexOf("retryJob?.cancel()"),
+        )
+    }
+
+    @Test
+    fun `active subscription refresh is bound to the verified session runtime and exact published snapshot`() {
+        val service = sourceFile("BoxService.kt")
+        val capture = sourceSection(
+            service,
+            "private fun captureActiveSubscriptionRefresh(",
+            "private fun isFlutterRestartCurrent(",
+        )
+        val plugin = sourceAt(
+            "../../packages/marten_native_resume/android/src/main/kotlin/app/marten/native_resume/MartenNativeResumePlugin.kt",
+        )
+
+        val sessionEpoch = capture.indexOf("val epoch = ServiceLifecycleOwnership.currentUserSessionEpoch() ?: return null")
+        val previousFingerprint = capture.indexOf("val previousFingerprint = Settings.activeConfigFingerprint", sessionEpoch)
+        val verifiedSession = capture.indexOf("verifiedVpnUserSessionEpoch != epoch", previousFingerprint)
+        val actualRuntimeOwner = capture.indexOf(
+            "!runtimeConfigOwnership.matches(generation, previousFingerprint)",
+            verifiedSession,
+        )
+        assertTrue(
+            "refresh capture must bind to the current user epoch, its verified VPN route, and the actual fingerprint owned by that live runtime generation",
+            sessionEpoch >= 0 && previousFingerprint > sessionEpoch && verifiedSession > previousFingerprint &&
+                actualRuntimeOwner > verifiedSession,
+        )
+
+        val changedOnly = capture.indexOf("if (replacement.fingerprint != previousFingerprint)")
+        val currentSnapshot = capture.indexOf(
+            "NativeResumeConfigStore.currentSnapshotRevision() != replacement.revision",
+            changedOnly,
+        )
+        val activeSnapshotMetadata = capture.indexOf(
+            "Settings.activeConfigFingerprint != replacement.fingerprint",
+            currentSnapshot,
+        )
+        val epochRecheck = capture.indexOf("ServiceLifecycleOwnership.runIfUserSessionEpochCurrent(epoch)", activeSnapshotMetadata)
+        assertTrue(
+            "only a changed replacement fingerprint can proceed, and it must still be the exact published snapshot and current persisted config",
+            changedOnly >= 0 && currentSnapshot > changedOnly && activeSnapshotMetadata > currentSnapshot &&
+                epochRecheck > activeSnapshotMetadata,
+        )
+
+        val nextGeneration = capture.indexOf("val nextGeneration = nextStartGeneration()", epochRecheck)
+        val admitReplacement = capture.indexOf(
+            "check(runtimeConfigOwnership.admit(nextGeneration, replacement.fingerprint, replacement.usesTurncoat))",
+            nextGeneration,
+        )
+        val blockProbes = capture.indexOf("LocalProbeAdmission.blockAndCancel()", admitReplacement)
+        val closeNetworkAdmission = capture.indexOf("NativeCrashDiagnostics.setNetworkAdmissionAllowed(false)", blockProbes)
+        val requestRecovery = capture.indexOf(
+            "requestCoreRecovery(\"active subscription refreshed\", nextGeneration)",
+            closeNetworkAdmission,
+        )
+        assertTrue(
+            "accepted refresh must advance and admit the replacement generation, retain fail-closed protection, and only then request native recovery",
+            nextGeneration > epochRecheck && admitReplacement > nextGeneration && blockProbes > admitReplacement &&
+                closeNetworkAdmission > blockProbes && requestRecovery > closeNetworkAdmission,
+        )
+
+        val captureHook = plugin.indexOf("val refresh = NativeResumeConfigPublisher.captureActiveSubscriptionRefresh?.invoke()")
+        val publish = plugin.indexOf("val stored = NativeResumeConfigPublisher.store(context, File(path), name)", captureHook)
+        val publishExactSnapshot = plugin.indexOf("refresh?.invoke(stored, name)", publish)
+        assertTrue(
+            "the headless store must capture the old owner before publication and pass the exact returned snapshot revision into its callback",
+            captureHook >= 0 && publish > captureHook && publishExactSnapshot > publish,
         )
     }
 
@@ -3142,6 +3302,22 @@ class ServiceRecoveryPolicyTest {
         )
         val terminal = functionBody(service, "terminateExpiredCoreRecovery")
 
+        val verifiedSession = launch.indexOf("val continueUntilStopped = userSessionEpoch != null && verifiedVpnUserSessionEpoch == userSessionEpoch")
+        val recoveryLaunch = launch.indexOf("recoverMobileCore(reason, generation, continueUntilStopped)", verifiedSession)
+        val deadlineWatchdogGate = launch.indexOf("if (!continueUntilStopped) startCoreWatchdog()", recoveryLaunch)
+        assertTrue(
+            "recovery must bind the unlimited retry policy to the already verified active VPN user-session epoch and omit its overall deadline watchdog",
+            verifiedSession >= 0 && recoveryLaunch > verifiedSession && deadlineWatchdogGate > recoveryLaunch,
+        )
+        assertTrue(
+            "an initial or never-verified session keeps the existing overall deadline watchdog",
+            launch.contains("if (!continueUntilStopped) startCoreWatchdog()"),
+        )
+        assertTrue(
+            "successful VPN route verification must record the exact user-session epoch used by later recovery admission",
+            service.contains("if (service is VPNService) verifiedVpnUserSessionEpoch = userSessionEpoch"),
+        )
+
         val onlineStart = launch.indexOf("coreRecoveryOnlineStartedAtElapsed =")
         val offlineStart = launch.indexOf("underlyingNetworkInitialized && observedUnderlyingNetwork == null", onlineStart)
         val initialClock = launch.indexOf("SystemClock.elapsedRealtime()", offlineStart)
@@ -3168,10 +3344,11 @@ class ServiceRecoveryPolicyTest {
 
         val deadline = recovery.indexOf("shouldTerminateExpiredCoreRecovery(", resume)
         val terminalCall = recovery.indexOf("terminateExpiredCoreRecovery(", deadline)
-        val firstAttempt = recovery.indexOf("val attempt = failedAttempts + 1", terminalCall)
+        val firstAttempt = recovery.indexOf("val attempt = (failedAttempts + 1L)", terminalCall)
         assertTrue(
             "the recovery loop must test the shared online deadline before every next native attempt",
-            deadline > resume && terminalCall > deadline && firstAttempt > terminalCall,
+            deadline > resume && terminalCall > deadline && firstAttempt > terminalCall &&
+                recovery.contains("continueUntilStopped = continueUntilStopped"),
         )
         assertFalse(
             "individual attempt setup must not renew the recovery generation deadline",
@@ -3189,6 +3366,23 @@ class ServiceRecoveryPolicyTest {
             "the watchdog must enforce the same policy rather than letting Starting persist forever",
             monitor.contains("shouldTerminateExpiredCoreRecovery(") &&
                 monitor.contains("terminateExpiredCoreRecovery(generation, readCoreStateSnapshot(coreClient), elapsedMs)"),
+        )
+
+        val retryWait = recovery.indexOf("if (continueUntilStopped && attemptNetworkEpoch != null)")
+        val boundedWake = recovery.indexOf("withTimeoutOrNull(retryDelayMs)", retryWait)
+        val generationWake = recovery.indexOf(
+            "DefaultNetworkMonitor.awaitNetworkEpochChange(serviceOwnerToken, attemptNetworkEpoch)",
+            boundedWake,
+        )
+        val fallback = recovery.indexOf("delay(retryDelayMs)", generationWake)
+        assertTrue(
+            "verified recovery retries early when the physical network generation changes and otherwise retains the capped delay",
+            retryWait >= 0 && boundedWake > retryWait && generationWake > boundedWake && fallback > generationWake,
+        )
+        assertTrue(
+            "generation wake remains bounded by the retry interval and the loop exits on cancellation or loss of the exact user session",
+            recovery.contains("while (currentCoroutineContext().isActive && shouldWatchCore(generation))") &&
+                recovery.contains("throw e") && recovery.contains("if (!shouldWatchCore(generation)) return"),
         )
         assertTrue(
             "the online budget must be selected once per live runtime class",

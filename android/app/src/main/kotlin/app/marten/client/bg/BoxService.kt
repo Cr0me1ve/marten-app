@@ -172,6 +172,9 @@ class BoxService(
         private var activeInstance: BoxService? = null
 
         init {
+            NativeResumeConfigPublisher.captureActiveSubscriptionRefresh = {
+                activeInstance?.captureActiveSubscriptionRefresh()
+            }
             NativeResumeConfigPublisher.captureProtectedSnapshotRevocation = {
                 val owner = activeInstance
                 if (owner == null) null else {
@@ -1424,6 +1427,8 @@ class BoxService(
     @Volatile
     private var coreRecoveryOnlineStartedAtElapsed = 0L
     @Volatile
+    private var verifiedVpnUserSessionEpoch: Long? = null
+    @Volatile
     private var terminalCoreCleanupFailurePublished = false
     @Volatile
     private var routeWatchdogFailures = 0
@@ -1866,6 +1871,51 @@ class BoxService(
     private fun currentRuntimeUsesTurncoat(): Boolean =
         runtimeConfigOwnership.usesTurncoat(currentStartGeneration()) ?: false
 
+    private fun captureActiveSubscriptionRefresh(): ((NativeResumeConfigStore.StoredConfig, String) -> Unit)? {
+        val generation = currentStartGeneration()
+        val epoch = ServiceLifecycleOwnership.currentUserSessionEpoch() ?: return null
+        val previousFingerprint = Settings.activeConfigFingerprint
+        if (verifiedVpnUserSessionEpoch != epoch ||
+            !runtimeConfigOwnership.matches(generation, previousFingerprint)
+        ) return null
+
+        return { replacement, name ->
+            if (replacement.fingerprint != previousFingerprint) {
+                platformStatusHandler.post {
+                    val admitted = synchronized(lifecycleLock) {
+                        if (!shouldContinueStart(generation) || flutterRestartSession != null ||
+                            !runtimeConfigOwnership.matches(generation, previousFingerprint) ||
+                            NativeResumeConfigStore.currentSnapshotRevision() != replacement.revision ||
+                            Settings.activeConfigFingerprint != replacement.fingerprint
+                        ) return@synchronized false
+
+                        ServiceLifecycleOwnership.runIfUserSessionEpochCurrent(epoch) {
+                            if (!ServiceLifecycleOwnership.isCurrent(serviceOwnerToken)) {
+                                return@runIfUserSessionEpochCurrent
+                            }
+                            val nextGeneration = nextStartGeneration()
+                            check(runtimeConfigOwnership.admit(nextGeneration, replacement.fingerprint, replacement.usesTurncoat))
+                            LocalProbeAdmission.blockAndCancel()
+                            NativeCrashDiagnostics.setNetworkAdmissionAllowed(false)
+                            retireNetworkTransition()
+                            invalidateVpnDataPlaneProof("active subscription refreshed", updateNativeReporting = false)
+                            stopCoreRuntimeMonitor()
+                            stopCoreWatchdog()
+                            stopRouteWatchdog()
+                            networkRecoveryJob?.cancel()
+                            networkRecoveryJob = null
+                            activeProfileName = name
+                            status.value = Status.Starting
+                            notification.show(activeProfileName, R.string.status_recovering)
+                            requestCoreRecovery("active subscription refreshed", nextGeneration)
+                        }
+                    }
+                    if (admitted) Log.i(TAG, "accepted refreshed subscription for the active VPN session")
+                }
+            }
+        }
+    }
+
     private fun isFlutterRestartCurrent(token: Long): Boolean = synchronized(lifecycleLock) {
         val restart = flutterRestartSession ?: return@synchronized false
         restart.token == token && restart.generation == startGeneration &&
@@ -1946,7 +1996,7 @@ class BoxService(
                 pending.awaitingRecoveryResult = true
             }
             if (!transferred) return@synchronized null
-            if (!launchCoreRecovery("Flutter restart stop deadline", pending.generation, nativeLeaseHeld = true)) {
+            if (!launchCoreRecovery("prepared Flutter restart", pending.generation, nativeLeaseHeld = true)) {
                 pending.recovering = false
                 pending.awaitingRecoveryResult = false
                 ServiceLifecycleOwnership.releaseNativeRecovery(serviceOwnerToken)
@@ -4210,6 +4260,7 @@ class BoxService(
         recoverOnProofChange: Boolean = true,
         onProofChanged: () -> Unit = {},
     ): Boolean {
+        val userSessionEpoch = ServiceLifecycleOwnership.currentUserSessionEpoch() ?: return false
         val unpreparedRestart = synchronized(lifecycleLock) {
             flutterRestartSession?.let { it.generation == generation && it.prepared == null } == true
         }
@@ -4255,7 +4306,9 @@ class BoxService(
         coreRuntimeMonitorJob = null
         cancelCoreRecoveryAdmissionRetry()
         val marked = withContext(Dispatchers.Main) {
-            if (!shouldContinueStart(generation)) {
+            if (!shouldContinueStart(generation) ||
+                !ServiceLifecycleOwnership.isUserSessionEpochCurrent(userSessionEpoch)
+            ) {
                 return@withContext false
             }
             // TUN or Android Network ownership can change after the first
@@ -4269,6 +4322,7 @@ class BoxService(
                 notification.show(activeProfileName, R.string.status_starting)
                 return@withContext false
             }
+            if (service is VPNService) verifiedVpnUserSessionEpoch = userSessionEpoch
             status.value = Status.Started
             Settings.strictVpnRouteVerified = true
             Mobile.updateCrashReporting()
@@ -6486,10 +6540,12 @@ class BoxService(
                 it.generation == generation && it.prepared != null
             }
             pendingRestart?.recovering = true
+            val userSessionEpoch = ServiceLifecycleOwnership.currentUserSessionEpoch()
+            val continueUntilStopped = userSessionEpoch != null && verifiedVpnUserSessionEpoch == userSessionEpoch
 
             lateinit var launched: Job
             launched = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                recoverMobileCore(reason, generation)
+                recoverMobileCore(reason, generation, continueUntilStopped)
             }
             coreRecoveryJob = launched
             coreRecoveryInProgress = true
@@ -6520,7 +6576,7 @@ class BoxService(
                     routeHealthMonitor?.rearm()
                 }
             }
-            startCoreWatchdog()
+            if (!continueUntilStopped) startCoreWatchdog()
             launched.start()
             true
         }
@@ -6618,7 +6674,7 @@ class BoxService(
         }
     }
 
-    private suspend fun recoverMobileCore(reason: String, generation: Long) {
+    private suspend fun recoverMobileCore(reason: String, generation: Long, continueUntilStopped: Boolean) {
         val recoveryUserSessionEpoch =
             ServiceLifecycleOwnership.currentUserSessionEpoch() ?: return
         val recoveryStartedAtElapsed = SystemClock.elapsedRealtime()
@@ -6637,6 +6693,7 @@ class BoxService(
         var traceOutcome = RecoveryTrace.Outcome.FAILED
         try {
             var failedAttempts = 0
+            val verifiedRetryDelay = if (continueUntilStopped) VerifiedVpnRetryDelay() else null
 
             while (currentCoroutineContext().isActive && shouldWatchCore(generation)) {
                 if (underlyingNetworkInitialized && observedUnderlyingNetwork == null) {
@@ -6686,13 +6743,15 @@ class BoxService(
                         underlyingNetworkAvailable = true,
                         elapsedMs = onlineElapsedMs,
                         timeoutMs = coreRecoveryOnlineTimeoutMs(),
+                        continueUntilStopped = continueUntilStopped,
                     )
                 ) {
                     terminateExpiredCoreRecovery(generation, coreState = null, elapsedMs = onlineElapsedMs)
                     return
                 }
 
-                val attempt = failedAttempts + 1
+                val attempt = (failedAttempts + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val attemptNetworkEpoch = DefaultNetworkMonitor.currentNetworkEpoch(serviceOwnerToken)
                 val configPath = Settings.activeConfigPath
                 if (configPath.isBlank()) return
                 if (shouldYieldToExternalVpn("core watchdog recovery")) {
@@ -6854,11 +6913,14 @@ class BoxService(
                     closeFailedRecoveryRuntime("failed core recovery attempt $attempt", generation)
                 }
                 if (!shouldWatchCore(generation)) return
-                val retryDelayMs = coreRecoveryRetryDelayMs(failedAttempts)
+                val retryDelayMs = verifiedRetryDelay?.afterFailure(
+                    onlineStartedAtMs = coreRecoveryOnlineStartedAtElapsed,
+                    nowMs = SystemClock.elapsedRealtime(),
+                ) ?: coreRecoveryRetryDelayMs(failedAttempts)
                 if (!cleanupReady) {
                     // An incomplete predecessor close is not a terminal route
                     // outcome. Keep the existing user session fail-closed and
-                    // retry within the one online recovery deadline.
+                    // retry only after its exact release barriers are closed.
                     ConnectionDiagnostics.record(
                         service,
                         component = "service",
@@ -6874,7 +6936,15 @@ class BoxService(
                     Log.w(TAG, "core watchdog recovery cleanup is still pending; retaining fail-closed session")
                 }
                 Log.w(TAG, "core watchdog recovery retry scheduled in ${retryDelayMs}ms")
-                trace.span(RecoveryTrace.Stage.RETRY_WAIT, attempt.toLong()) { delay(retryDelayMs) }
+                trace.span(RecoveryTrace.Stage.RETRY_WAIT, attempt.toLong()) {
+                    if (continueUntilStopped && attemptNetworkEpoch != null) {
+                        withTimeoutOrNull(retryDelayMs) {
+                            DefaultNetworkMonitor.awaitNetworkEpochChange(serviceOwnerToken, attemptNetworkEpoch)
+                        }
+                    } else {
+                        delay(retryDelayMs)
+                    }
+                }
             }
         } catch (e: CancellationException) {
             traceOutcome = RecoveryTrace.Outcome.CANCELLED

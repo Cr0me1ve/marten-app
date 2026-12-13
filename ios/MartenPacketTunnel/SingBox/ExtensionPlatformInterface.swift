@@ -11,10 +11,11 @@ import Network
 import NetworkExtension
 import Security
 
-public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol {
+public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxPacketTunnelProviderProtocol {
     
     
     private var tunnel: ExtensionProvider
+    private lazy var packetIO = PacketFlowIO(tunnel.packetFlow)
     private var networkSettings: NEPacketTunnelNetworkSettings?
     private static let turncoatCredentialLock = NSLock()
     private static let turncoatCredentialService = "app.marten.client.turncoat-credentials-v1"
@@ -23,21 +24,28 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         self.tunnel = tunnel
     }
 
-    public func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
-        NSLog("H?A1")
-        try runBlocking { [self] in
-            try await openTun0(options, ret0_)
-        }
+    public func openTun(_: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
+        ret0_?.pointee = -1
+        throw PacketFlowError.requiresPacketFlow
     }
 
-    private func openTun0(_ options: LibboxTunOptionsProtocol?, _ ret0_: UnsafeMutablePointer<Int32>?) async throws {
+    public func openPacketTunnel(_ options: LibboxTunOptionsProtocol?) throws -> LibboxPacketTunnelFlowProtocol {
         guard let options else {
             throw NSError(domain: "ExtensionPlatformInterface", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Nil options")])
         }
-        guard let ret0_ else {
-            throw NSError(domain: "ExtensionPlatformInterface", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Nil return pointer")])
+        return try runBlocking { [self] in
+            let flow = try packetIO.open()
+            do {
+                try await applyTunnelSettings(options)
+                return flow
+            } catch {
+                flow.close()
+                throw error
+            }
         }
+    }
 
+    private func applyTunnelSettings(_ options: LibboxTunOptionsProtocol) async throws {
 //        let prefs = tunnel.overridePreferences ?? ExtensionProvider.OverridePreferences()
         let autoRouteUseSubRangesByDefault = true//prefs.autoRouteUseSubRangesByDefault // await SharedPreferences.autoRouteUseSubRangesByDefault.get()
         let excludeAPNs = false//prefs.excludeAPNsRoute //await SharedPreferences.excludeAPNsRoute.get()
@@ -201,20 +209,8 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             settings.proxySettings = proxySettings
         }
 
-        networkSettings = settings
         try await tunnel.setTunnelNetworkSettings(settings)
-
-        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32 {
-            ret0_.pointee = tunFd
-            return
-        }
-
-        let tunFdFromLoop = LibboxGetTunnelFileDescriptor()
-        if tunFdFromLoop != -1 {
-            ret0_.pointee = tunFdFromLoop
-        } else {
-            throw NSError(domain: "missing file descriptor", code: 0)
-        }
+        networkSettings = settings
     }
 
     public func usePlatformAutoDetectControl() -> Bool {

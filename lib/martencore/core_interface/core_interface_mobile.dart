@@ -1130,8 +1130,8 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
 
   @override
   Future<bool> recoverFlutterRestart(int token) async =>
-      // Native owns the bounded online budget and passive offline wait. Stop
-      // retires that exact operation and completes this wait without a timer.
+      // Native owns retry and passive offline waits. Stop retires this exact
+      // recovery and completes the wait without a separate Flutter timer.
       await methodChannel.invokeMethod<bool>('recover_flutter_restart', token) ?? false;
 
   @override

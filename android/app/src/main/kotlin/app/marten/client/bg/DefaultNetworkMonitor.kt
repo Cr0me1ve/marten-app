@@ -181,6 +181,14 @@ object DefaultNetworkMonitor {
         }
     }
 
+    internal suspend fun awaitNetworkEpochChange(ownerToken: Long, epoch: Long): Boolean =
+        awaitStartupNetworkObservation {
+            synchronized(ownershipLock) {
+                if (activeRegistration?.ownerToken != ownerToken) null
+                else StartupNetworkObservation(physicalNetworkEpoch != epoch, networkObservationWaiter)
+            }
+        }
+
     internal fun currentNetworkEpoch(ownerToken: Long): Long? = synchronized(ownershipLock) {
         physicalNetworkEpoch.takeIf { activeRegistration?.ownerToken == ownerToken }
     }

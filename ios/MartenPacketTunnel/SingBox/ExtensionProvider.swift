@@ -105,9 +105,9 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             // Initialize mobile setup with error handling
             try await nativeOperation(phase: "setup", timeout: 15) { [self] in
                 var setupError: NSError?
-                MobileSetup(sharedDir, workDir, cacheDir, 4,
+                MobileSetupPacketTunnel(sharedDir, workDir, cacheDir, 4,
                     "127.0.0.1:\(snapshot.grpcServiceModePort)", "", false,
-                    platformInterface, &setupError)
+                    platformInterface, platformInterface, &setupError)
                 if let setupError { throw setupError }
                 LibboxSetMemoryLimit(!snapshot.disableMemoryLimit)
             }

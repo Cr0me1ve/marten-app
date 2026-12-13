@@ -1415,6 +1415,271 @@ void main() {
       expect(notifier.rememberedForOutbounds('profile-a', reordered, origin: origin), isNull);
     });
 
+    test('migrates a legacy source order before refresh so removal selects its old successor', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      const origin = 'https://subscription.example.test';
+      final oldConfig = _rememberedSelectionConfig();
+      final oldOutbounds = parseLocalOutbounds(jsonEncode(oldConfig));
+      final initial = SelectedProxyByProfileNotifier(prefs);
+      await initial.selectForOutbounds('profile-a', 'Alpha', oldOutbounds, origin: origin);
+
+      final stored = jsonDecode(prefs.getString('selected_proxy_by_profile')!) as Map<String, dynamic>;
+      final legacyEntry = Map<String, dynamic>.from(stored['profile-a'] as Map)..remove('source_order');
+      await prefs.setString('selected_proxy_by_profile', jsonEncode({'profile-a': legacyEntry}));
+      final legacy = SelectedProxyByProfileNotifier(prefs);
+      var previousConfigReads = 0;
+
+      await legacy.rememberAndroidSubscriptionOrderBeforeRefresh(
+        'profile-a',
+        () async {
+          previousConfigReads++;
+          return jsonEncode(oldConfig);
+        },
+        origin: origin,
+      );
+
+      expect(previousConfigReads, 1);
+      final migrated = jsonDecode(prefs.getString('selected_proxy_by_profile')!) as Map<String, dynamic>;
+      final sourceOrder = (migrated['profile-a'] as Map)['source_order'] as List<dynamic>;
+      expect(sourceOrder, hasLength(oldOutbounds.length));
+
+      final refreshedConfig = _rememberedSelectionConfig();
+      refreshedConfig['outbounds'] = [
+        for (final outbound in oldConfig['outbounds'] as List)
+          if ((outbound as Map)['tag'] != 'Alpha') outbound,
+      ];
+      final refreshed = parseLocalOutbounds(jsonEncode(refreshedConfig));
+      expect(legacy.rememberedForOutbounds('profile-a', refreshed, origin: origin), isNull);
+      final decision = legacy.androidSubscriptionSelectionForOutbounds('profile-a', refreshed, origin: origin);
+      expect(decision?.tag, 'Beta');
+    });
+
+    test('committing a reordered subscription replaces its fallback order before a route is removed', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+
+      Map<String, dynamic> subscriptionConfig(List<String> selectableOrder) {
+        final config = _rememberedSelectionConfig();
+        final original = (config['outbounds'] as List)
+            .map((item) => Map<String, dynamic>.from(item as Map))
+            .toList();
+        final byTag = <String, Map<String, dynamic>>{
+          for (final outbound in original) outbound['tag'] as String: outbound,
+          'Gamma': {
+            'type': 'vless',
+            'tag': 'Gamma',
+            'server': 'gamma.example.test',
+            'server_port': 443,
+            'uuid': '00000000-0000-0000-0000-000000000003',
+            'tls': {'enabled': true, 'server_name': 'gamma.example.test'},
+          },
+        };
+        config['outbounds'] = [
+          for (final tag in selectableOrder) byTag[tag]!,
+          byTag['direct']!,
+        ];
+        final subscription = config['subscription'] as Map<String, dynamic>;
+        final provenance = subscription['import_provenance'] as Map<String, dynamic>;
+        final routes = provenance['routes'] as Map<String, dynamic>;
+        routes['Gamma'] = {
+          'source_tag': 'publisher-gamma',
+          'runtime_tag': 'Gamma',
+          'source_id': 'stable-gamma-id',
+          'options_tag': 'publisher-gamma',
+          'ambiguous': false,
+        };
+        return config;
+      }
+
+      final originalRaw = jsonEncode(subscriptionConfig(['Alpha', 'Beta', 'Gamma']));
+      final original = parseLocalOutbounds(originalRaw);
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+
+      final reorderedRaw = jsonEncode(subscriptionConfig(['Alpha', 'Gamma', 'Beta']));
+      await notifier.rememberCommittedAndroidSubscriptionSelection('profile-a', reorderedRaw, origin: origin);
+      final reordered = parseLocalOutbounds(reorderedRaw);
+      expect(notifier.rememberedForOutbounds('profile-a', reordered, origin: origin), 'Beta');
+
+      final afterRemoval = parseLocalOutbounds(jsonEncode(subscriptionConfig(['Alpha', 'Gamma'])));
+      final decision = notifier.androidSubscriptionSelectionForOutbounds('profile-a', afterRemoval, origin: origin);
+      expect(
+        decision?.tag,
+        'Alpha',
+        reason: 'after the committed order Alpha, Gamma, Beta, removing Beta wraps to refreshed-order Alpha; the old order would choose Gamma',
+      );
+    });
+
+    test('Android subscription selection follows its source across a refreshed reorder and stays origin scoped', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      const otherOrigin = 'https://other-subscription.example.test';
+      LocalOutbound outbound(String tag, String source, String security) => LocalOutbound(
+        tag: tag,
+        type: 'vless',
+        server: '$tag.example.test',
+        serverPort: 443,
+        selectionIdentity: security,
+        selectionSourceIdentity: source,
+      );
+      final original = [
+        outbound('Alpha', 'source-alpha', 'security-alpha'),
+        outbound('Beta', 'source-beta', 'security-beta'),
+        outbound('Gamma', 'source-gamma', 'security-gamma'),
+      ];
+      final refreshed = [
+        outbound('Gamma', 'source-gamma', 'security-gamma'),
+        outbound('Alpha', 'source-alpha', 'security-alpha'),
+        outbound('Beta', 'source-beta', 'security-beta'),
+      ];
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+
+      final decision = notifier.androidSubscriptionSelectionForOutbounds('profile-a', refreshed, origin: origin);
+      expect(decision?.tag, 'Beta');
+      expect(
+        resolveSelectedOutboundTag(
+          refreshed.map((item) => item.tag),
+          remembered: 'Alpha',
+          androidSubscriptionSelection: decision,
+        ),
+        'Beta',
+        reason: 'the verified selected source wins over the generic remembered fallback after reordering',
+      );
+      expect(
+        notifier.androidSubscriptionSelectionForOutbounds('profile-a', refreshed, origin: otherOrigin),
+        isNull,
+      );
+      expect(
+        notifier.androidSubscriptionSelectionForOutbounds('profile-a', refreshed, origin: null),
+        isNull,
+      );
+    });
+
+    test('Android subscription removal selects the first surviving old successor, then wraps to refreshed order', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      LocalOutbound outbound(String tag, String source) => LocalOutbound(
+        tag: tag,
+        type: 'vless',
+        server: '$tag.example.test',
+        serverPort: 443,
+        selectionIdentity: 'security-$source',
+        selectionSourceIdentity: source,
+      );
+      final original = [
+        outbound('Alpha', 'source-alpha'),
+        outbound('Beta', 'source-beta'),
+        outbound('Gamma', 'source-gamma'),
+        outbound('Delta', 'source-delta'),
+      ];
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+      final afterRemoval = [
+        outbound('Delta', 'source-delta'),
+        outbound('Gamma', 'source-gamma'),
+        outbound('Alpha', 'source-alpha'),
+      ];
+      final successor = notifier.androidSubscriptionSelectionForOutbounds('profile-a', afterRemoval, origin: origin);
+      expect(successor?.tag, 'Gamma');
+      expect(
+        resolveSelectedOutboundTag(afterRemoval.map((item) => item.tag), androidSubscriptionSelection: successor),
+        'Gamma',
+      );
+
+      await notifier.selectForOutbounds('profile-a', 'Delta', original, origin: origin);
+      final wrappedCatalog = [
+        outbound('Gamma', 'source-gamma'),
+        outbound('Alpha', 'source-alpha'),
+        outbound('Beta', 'source-beta'),
+      ];
+      final wrapped = notifier.androidSubscriptionSelectionForOutbounds('profile-a', wrappedCatalog, origin: origin);
+      expect(wrapped?.tag, 'Gamma');
+      expect(
+        resolveSelectedOutboundTag(wrappedCatalog.map((item) => item.tag), androidSubscriptionSelection: wrapped),
+        'Gamma',
+      );
+    });
+
+    test('Android subscription selection fails closed for an ambiguous source and explicit pending selection wins', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final notifier = SelectedProxyByProfileNotifier(prefs);
+      const origin = 'https://subscription.example.test';
+      const original = [
+        LocalOutbound(
+          tag: 'Alpha',
+          type: 'vless',
+          server: 'alpha.example.test',
+          serverPort: 443,
+          selectionIdentity: 'security-alpha',
+          selectionSourceIdentity: 'source-alpha',
+        ),
+        LocalOutbound(
+          tag: 'Beta',
+          type: 'vless',
+          server: 'beta.example.test',
+          serverPort: 443,
+          selectionIdentity: 'security-beta',
+          selectionSourceIdentity: 'source-beta',
+        ),
+      ];
+      const ambiguousRefresh = [
+        LocalOutbound(
+          tag: 'Alpha',
+          type: 'vless',
+          server: 'alpha.example.test',
+          serverPort: 443,
+          selectionIdentity: 'security-alpha',
+          selectionSourceIdentity: 'source-alpha',
+        ),
+        LocalOutbound(
+          tag: 'Beta renamed',
+          type: 'vless',
+          server: 'beta.example.test',
+          serverPort: 443,
+          selectionIdentity: 'security-beta',
+          selectionSourceIdentity: 'source-beta',
+          selectionAmbiguous: true,
+        ),
+      ];
+
+      await notifier.selectForOutbounds('profile-a', 'Beta', original, origin: origin);
+      final decision = notifier.androidSubscriptionSelectionForOutbounds(
+        'profile-a',
+        ambiguousRefresh,
+        origin: origin,
+      );
+
+      expect(decision, isNotNull, reason: 'a bound but unsafe selection is distinct from no bound record');
+      expect(decision!.tag, isNull);
+      expect(
+        resolveSelectedOutboundTag(
+          ambiguousRefresh.map((item) => item.tag),
+          remembered: 'Alpha',
+          androidSubscriptionSelection: decision,
+        ),
+        isNull,
+        reason: 'an ambiguous bound source must not fall through to the generic remembered or first-route fallback',
+      );
+      expect(
+        resolveSelectedOutboundTag(
+          ambiguousRefresh.map((item) => item.tag),
+          pending: 'Alpha',
+          remembered: 'Beta renamed',
+          androidSubscriptionSelection: decision,
+        ),
+        'Alpha',
+        reason: 'an explicit pending choice remains authoritative over automatic subscription continuity',
+      );
+    });
+
     test('malformed optional continuity on remembered B is ignored in ordinary mode', () async {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();

@@ -46,6 +46,7 @@ object NativeResumeConfigStore {
         val encryptedPath: String,
         val usesTurncoat: Boolean,
         val fingerprint: String,
+        val revision: Long,
     )
 
     class PreparedConfig internal constructor(
@@ -100,7 +101,7 @@ object NativeResumeConfigStore {
             staged.delete()
         }
         snapshotRevision += 1L
-        return StoredConfig(target.absolutePath, prepared.usesTurncoat, prepared.fingerprint)
+        return StoredConfig(target.absolutePath, prepared.usesTurncoat, prepared.fingerprint, snapshotRevision)
     }
 
     @Synchronized

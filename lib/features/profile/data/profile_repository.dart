@@ -28,6 +28,8 @@ import 'package:marten/utils/custom_loggers.dart';
 import 'package:uuid/uuid.dart';
 
 typedef SubscriptionCanonicalizer = Future<String> Function({required String content, required String settingsJson});
+typedef AndroidSubscriptionSelectionUpdate =
+    Future<void> Function(RemoteProfileEntity profile, Future<String> Function() readConfig);
 
 abstract interface class ProfileRepository {
   TaskEither<ProfileFailure, Unit> init();
@@ -76,13 +78,17 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
     required ProfileParser profileParser,
     required DeviceIdentity deviceIdentity,
     SubscriptionCanonicalizer? canonicalizeSubscription,
+    AndroidSubscriptionSelectionUpdate? migrateAndroidRefreshSelection,
+    AndroidSubscriptionSelectionUpdate? rememberCommittedAndroidRefreshSelection,
   }) : _profileParser = profileParser,
        _readConfigOptionRepository = readConfigOptionRepository,
        _readSingbox = readSingbox,
        _profilePathResolver = profilePathResolver,
        _profileDataSource = profileDataSource,
        _deviceIdentity = deviceIdentity,
-       _canonicalizeSubscription = canonicalizeSubscription;
+       _canonicalizeSubscription = canonicalizeSubscription,
+       _migrateAndroidRefreshSelection = migrateAndroidRefreshSelection,
+       _rememberCommittedAndroidRefreshSelection = rememberCommittedAndroidRefreshSelection;
 
   final ProfileDataSource _profileDataSource;
   final ProfilePathResolver _profilePathResolver;
@@ -91,6 +97,8 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
   final ProfileParser _profileParser;
   final DeviceIdentity _deviceIdentity;
   final SubscriptionCanonicalizer? _canonicalizeSubscription;
+  final AndroidSubscriptionSelectionUpdate? _migrateAndroidRefreshSelection;
+  final AndroidSubscriptionSelectionUpdate? _rememberCommittedAndroidRefreshSelection;
   final Map<String, Future<String>> _configRepairs = {};
   final Map<String, CancelToken> _repairCancelTokens = {};
   late final _mutations = ProfileMutationCoordinator(_profilePathResolver.directory);
@@ -241,6 +249,7 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
           temp: temp,
           validate: validate,
           cancelToken: cancelToken,
+          isSubscriptionRefresh: true,
         );
         return unit;
       }, _profileStorageFailure),
@@ -318,6 +327,7 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
     required bool validate,
     CancelToken? cancelToken,
     String? importUrl,
+    bool isSubscriptionRefresh = false,
   }) async {
     final staged = File('${temp.path}.encrypted');
     try {
@@ -338,6 +348,13 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
           throw const ProfileFailure.cancelByUser('profile generation replaced');
         }
         final destination = _profilePathResolver.file(id);
+        if (isSubscriptionRefresh && expected is RemoteProfileEntity && _migrateAndroidRefreshSelection != null) {
+          try {
+            await _migrateAndroidRefreshSelection(expected, () => _readStoredConfig(destination));
+          } catch (_) {
+            loggy.debug('previous server order could not be recovered during subscription refresh');
+          }
+        }
         await _withProfileFileRollback(
           destination,
           () => TaskEither.tryCatch(
@@ -355,6 +372,15 @@ class ProfileRepositoryImpl with ExceptionHandler, InfraLogger implements Profil
             _profileStorageFailure,
           ),
         ).getOrElse((failure) => throw failure).run();
+        if (isSubscriptionRefresh &&
+            expected is RemoteProfileEntity &&
+            _rememberCommittedAndroidRefreshSelection != null) {
+          try {
+            await _rememberCommittedAndroidRefreshSelection(expected, () => _readStoredConfig(destination));
+          } catch (_) {
+            loggy.debug('updated server order could not be remembered after subscription refresh');
+          }
+        }
       });
     } finally {
       await _deleteIfExists(staged);

@@ -15,6 +15,8 @@ object NativeResumeConfigPublisher {
     /** Same-process service hook. The service captures/fences its exact owner. */
     @Volatile
     var captureProtectedSnapshotRevocation: (() -> ((String) -> Unit)?)? = null
+    @Volatile
+    var captureActiveSubscriptionRefresh: (() -> ((NativeResumeConfigStore.StoredConfig, String) -> Unit)?)? = null
     private const val PREFERENCES_NAME = "FlutterSharedPreferences"
     private const val ACTIVE_CONFIG_PATH = "flutter.active_config_path"
     private const val ACTIVE_PROFILE_NAME = "flutter.active_profile_name"

@@ -160,7 +160,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           : await ProfileCrypto.decryptFile(encryptedFile, (await readDeviceIdentity()).clientSecret);
       final (config: coreConfig, :splitTunnel) = ProfileParser.separateMartenSubscriptionMetadata(rawConfig);
       final tags = selectableOutboundTagsFromConfig(coreConfig);
-      final selectedTag = _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: true);
+      final selectedTag = await _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: true);
       final plan = selectedTag == null ? null : await _resolveSelectedPlan(profile, coreConfig, rawConfig, selectedTag);
       final bypass = await configOptionRepository.readDestinationBypass(
         DestinationBypass.fromSubscriptionMetadata(splitTunnel),
@@ -414,6 +414,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     bool disableMemoryLimit, {
     DesktopStartupRoute? desktopRecoveryRoute,
     bool retryWindowsRoute = false,
+    bool recoverAndroidRefresh = false,
     void Function(DesktopStartupRoute)? onPreparedDesktopRoute,
   }) {
     final generation = _markConnectionIntent(_ConnectionIntent.start);
@@ -428,7 +429,13 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
             // A terminal platform stop/start here would drop that owner and
             // rely only on system lockdown during an ordinary profile reload.
             (path, displayName) => singbox
-                .restart(path, displayName, disableMemoryLimit, isCurrent: () => !_isConnectionStale(generation))
+                .restart(
+                  path,
+                  displayName,
+                  disableMemoryLimit,
+                  isCurrent: () => !_isConnectionStale(generation),
+                  recoverAndroidRefresh: recoverAndroidRefresh,
+                )
                 .mapLeft(UnexpectedConnectionFailure.new),
             generation: generation,
             disableMemoryLimit: disableMemoryLimit,
@@ -719,7 +726,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
         final tags = selectableOutboundTagsFromConfig(coreConfig);
         final verifiedDesktopRoute = desktopStartupRoute ?? desktopRecoveryRoute;
         final selectedTag = verifiedDesktopRoute == null
-            ? _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: retryWindowsRoute)
+            ? await _selectedOutboundTag(profile, tags, rawConfig, preserveVerifiedWindowsRoute: retryWindowsRoute)
             : verifiedDesktopRoute.select(
                 profile.id,
                 selectionOutboundsFromConfig(rawConfig, tags),
@@ -1110,12 +1117,12 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     return DesktopStartupRoute(profile.id, fingerprint, stableCatalog: Platform.isWindows);
   }
 
-  String? _selectedOutboundTag(
+  Future<String?> _selectedOutboundTag(
     ProfileEntity profile,
     List<String> tags,
     String rawConfig, {
     bool preserveVerifiedWindowsRoute = false,
-  }) {
+  }) async {
     if (tags.isEmpty) return null;
     final items = selectionOutboundsFromConfig(rawConfig, tags);
     final origin = routeSelectionOrigin(profile);
@@ -1126,15 +1133,24 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       final verifiedTag = saved?.select(profile.id, items, origin);
       if (verifiedTag != null) return verifiedTag;
     }
-    return resolveSelectedOutboundTag(
+    final remembered = ref.read(selectedProxyByProfileProvider.notifier);
+    final pending = ref
+        .read(pendingProxySelectionProvider.notifier)
+        .selectedForOutbounds(profile.id, items, origin: origin, revision: profile.revision);
+    if (Platform.isAndroid && origin != null) await remembered.reloadRememberedSelections();
+    final androidSelection = Platform.isAndroid
+        ? remembered.androidSubscriptionSelectionForOutbounds(profile.id, items, origin: origin)
+        : null;
+    final selected = resolveSelectedOutboundTag(
       tags,
-      pending: ref
-          .read(pendingProxySelectionProvider.notifier)
-          .selectedForOutbounds(profile.id, items, origin: origin, revision: profile.revision),
-      remembered: ref
-          .read(selectedProxyByProfileProvider.notifier)
-          .rememberedForOutbounds(profile.id, items, origin: origin),
+      pending: pending,
+      remembered: remembered.rememberedForOutbounds(profile.id, items, origin: origin),
+      androidSubscriptionSelection: androidSelection,
     );
+    if (androidSelection != null && selected == null) {
+      throw const ConnectionFailure.invalidConfig('The selected subscription route is ambiguous or unavailable.');
+    }
+    return selected;
   }
 
   Future<({String config, String? tag, bool usesTurncoat, StartupEndpointProbe? startupEndpoint})>

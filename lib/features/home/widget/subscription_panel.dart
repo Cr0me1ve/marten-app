@@ -502,8 +502,23 @@ class _OfflineServerList extends HookConsumerWidget {
           : ref
                 .read(selectedProxyByProfileProvider.notifier)
                 .rememberedForOutbounds(activeProfile.id, items, origin: routeSelectionOrigin(activeProfile));
-      final selectedTag = resolveSelectedOutboundTag(tags, pending: pending, remembered: remembered);
+      final androidSelection = PlatformUtils.isAndroid && activeProfile?.id == profileId
+          ? ref
+                .read(selectedProxyByProfileProvider.notifier)
+                .androidSubscriptionSelectionForOutbounds(
+                  profileId,
+                  items,
+                  origin: routeSelectionOrigin(activeProfile!),
+                )
+          : null;
+      final selectedTag = resolveSelectedOutboundTag(
+        tags,
+        pending: pending,
+        remembered: remembered,
+        androidSubscriptionSelection: androidSelection,
+      );
       if (activeProfile != null &&
+          androidSelection == null &&
           selectedTag != null &&
           remembered != selectedTag &&
           !ambiguousSelectionTags(items).contains(selectedTag)) {

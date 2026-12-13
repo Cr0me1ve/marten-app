@@ -919,7 +919,13 @@ class MartenCoreService with InfraLogger {
     return left(message);
   }
 
-  TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit, {bool Function()? isCurrent}) {
+  TaskEither<String, Unit> restart(
+    String path,
+    String name,
+    bool disableMemoryLimit, {
+    bool Function()? isCurrent,
+    bool recoverAndroidRefresh = false,
+  }) {
     return TaskEither(() async {
       loggy.debug("restarting");
       if (Platform.isMacOS || Platform.isWindows) {
@@ -954,6 +960,7 @@ class MartenCoreService with InfraLogger {
           loggy.warning('Android restart config preparation failed (${error.runtimeType})');
           return left('Android restart config preparation failed');
         }
+        if (recoverAndroidRefresh) return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);
       }
       // if (!await core.restart(path, name)) {
       try {
@@ -969,31 +976,7 @@ class MartenCoreService with InfraLogger {
         if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
         if (restartToken != null && restartToken > 0 && isIncompleteCoreStopError(e)) {
           loggy.warning('native restart stop deadline reached; transferring exact intent to Android recovery');
-          try {
-            if (await core.recoverFlutterRestart(restartToken)) {
-              if (!await isCurrentRestart()) return left(coreOperationCancelledMessage);
-              _setCurrentState(const CoreStatus.started());
-              _nativeRestartCompleted = true;
-              // The service has already selected and proved the immutable
-              // requested config. Observer reattachment is presentation work.
-              try {
-                await _establishStartedBackgroundControlSession(core.backgroundLifecycleGeneration);
-              } catch (error) {
-                loggy.warning('native restart observation attach failed (${error.runtimeType})');
-              }
-              if (!await isCurrentRestart()) {
-                _nativeRestartCompleted = false;
-                return left(coreOperationCancelledMessage);
-              }
-              ref.read(coreRestartSignalProvider.notifier).restart();
-              return right(unit);
-            }
-          } catch (error) {
-            loggy.warning('Android restart recovery did not complete (${error.runtimeType})');
-          }
-          // Native owns its terminal failure/Stop or ongoing fail-closed hold;
-          // an obsolete Flutter failure must not clear a newer native intent.
-          return left(coreOperationCancelledMessage);
+          return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);
         }
         loggy.error("failed to restart bg core: $e");
         if (_isExpectedRestartTransportShutdown(e)) {
@@ -1032,6 +1015,30 @@ class MartenCoreService with InfraLogger {
       // }
       // return right(unit);
     });
+  }
+
+  Future<Either<String, Unit>> _recoverPreparedAndroidRestart(int token, Future<bool> Function() isCurrent) async {
+    try {
+      if (await core.recoverFlutterRestart(token) && await isCurrent()) {
+        _setCurrentState(const CoreStatus.started());
+        _nativeRestartCompleted = true;
+        // The service has already selected and proved the staged config.
+        try {
+          await _establishStartedBackgroundControlSession(core.backgroundLifecycleGeneration);
+        } catch (error) {
+          loggy.warning('native restart observation attach failed (${error.runtimeType})');
+        }
+        if (await isCurrent()) {
+          ref.read(coreRestartSignalProvider.notifier).restart();
+          return right(unit);
+        }
+        _nativeRestartCompleted = false;
+      }
+    } catch (error) {
+      loggy.warning('Android restart recovery did not complete (${error.runtimeType})');
+    }
+    // The native service publishes the outcome and owns any pending cleanup.
+    return left(coreOperationCancelledMessage);
   }
 
   bool _isExpectedRestartTransportShutdown(GrpcError error) {

@@ -124,9 +124,30 @@ internal fun isFailClosedVpnBarrierReady(
         retainedGeneration.markerAddress in publishedMarkerAddresses &&
         tunRuntimeHealthy
 
+private const val CORE_RECOVERY_MAX_RETRY_DELAY_MS = 60_000L
+private const val VERIFIED_VPN_FAST_RETRY_WINDOW_MS = 60_000L
+
 internal fun coreRecoveryRetryDelayMs(failedAttempts: Int): Long {
     val exponentialStep = (failedAttempts.coerceAtLeast(1) - 1).coerceAtMost(5)
-    return (2_000L shl exponentialStep).coerceAtMost(60_000L)
+    return (2_000L shl exponentialStep).coerceAtMost(CORE_RECOVERY_MAX_RETRY_DELAY_MS)
+}
+
+internal class VerifiedVpnRetryDelay {
+    private var onlineWindowStartMs = 0L
+    private var nextBackoffAttempt = 2
+
+    fun afterFailure(onlineStartedAtMs: Long, nowMs: Long): Long {
+        if (onlineWindowStartMs != onlineStartedAtMs) {
+            onlineWindowStartMs = onlineStartedAtMs
+            nextBackoffAttempt = 2
+        }
+        if (onlineStartedAtMs <= 0L || nowMs - onlineStartedAtMs < VERIFIED_VPN_FAST_RETRY_WINDOW_MS) {
+            return coreRecoveryRetryDelayMs(1)
+        }
+        val delayMs = coreRecoveryRetryDelayMs(nextBackoffAttempt)
+        if (delayMs < CORE_RECOVERY_MAX_RETRY_DELAY_MS) nextBackoffAttempt++
+        return delayMs
+    }
 }
 
 /** Maps verbose in-memory recovery reasons to fixed privacy-safe diagnostics. */
@@ -137,6 +158,7 @@ internal fun coreRecoveryReasonCategory(reason: String): String {
         "verified route did not produce a healthy android tun" in normalized -> "tun_health"
         "network route recovery" in normalized -> "network_route"
         "native" in normalized && "reset" in normalized -> "native_reset"
+        "active subscription refreshed" in normalized -> "subscription_refresh"
         "native startup route" in normalized ||
             "selected-route" in normalized ||
             "selected server unavailable" in normalized -> "startup_route"
@@ -269,7 +291,7 @@ internal fun shouldRecoverUnverifiedRunningCore(
     elapsedMs >= timeoutMs
 
 /**
- * Applies one deadline to the whole continuously-online recovery generation.
+ * Bounds recovery of a startup that has never verified a VPN route.
  * Individual native attempts and their backoff must never renew this budget.
  * A missing physical network is parked separately on Android's network callback
  * and therefore does not consume or expire the online recovery window.
@@ -280,7 +302,8 @@ internal fun shouldTerminateExpiredCoreRecovery(
     underlyingNetworkAvailable: Boolean,
     elapsedMs: Long,
     timeoutMs: Long,
-): Boolean = recoveryInProgress &&
+    continueUntilStopped: Boolean = false,
+): Boolean = !continueUntilStopped && recoveryInProgress &&
     userSessionActive &&
     underlyingNetworkAvailable &&
     elapsedMs >= timeoutMs

@@ -15,7 +15,15 @@ void main() {
       connectedListener,
       contains('rememberedForOutbounds(activeProfile.id, outbounds, origin: routeSelectionOrigin(activeProfile))'),
     );
-    expect(connectedListener, contains('if (remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag))'));
+    expect(connectedListener, contains('final androidSelection = PlatformUtils.isAndroid'));
+    expect(connectedListener, contains('.androidSubscriptionSelectionForOutbounds('));
+    expect(connectedListener, contains('androidSubscriptionSelection: androidSelection,'));
+    expect(connectedListener, contains('remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag)'));
+    expect(
+      connectedListener,
+      contains('if (androidSelection == null && remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag))'),
+      reason: 'Android source continuity must not be rewritten from the generic remembered fallback',
+    );
     expect(connectedListener, contains('selectedProxyByProfileProvider.notifier)'));
     expect(connectedListener, contains('.selectForOutbounds(activeProfile.id, tag, outbounds'));
     expect(connectedListener, contains('completed\n      // the fresh route probe before Connected is published'));

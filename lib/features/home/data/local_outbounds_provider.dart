@@ -515,12 +515,21 @@ List<String> selectableOutboundTagsFromConfig(String raw) {
   }
 }
 
-String? resolveSelectedOutboundTag(Iterable<String> tags, {String? pending, String? remembered}) {
+String? resolveSelectedOutboundTag(
+  Iterable<String> tags, {
+  String? pending,
+  String? remembered,
+  ({String? tag})? androidSubscriptionSelection,
+}) {
   final available = tags.where((tag) => tag.isNotEmpty).toList(growable: false);
   if (available.isEmpty) return null;
   final availableSet = available.toSet();
   if (pending != null && pending.isNotEmpty && availableSet.contains(pending)) {
     return pending;
+  }
+  if (androidSubscriptionSelection != null) {
+    final tag = androidSubscriptionSelection.tag;
+    return availableSet.contains(tag) ? tag : null;
   }
   if (remembered != null && remembered.isNotEmpty && availableSet.contains(remembered)) {
     return remembered;
@@ -1001,6 +1010,10 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
             fingerprint: value['fingerprint']?.toString(),
             sourceIdentity: value['source_identity']?.toString(),
             securityIdentity: value['security_identity']?.toString(),
+            sourceOrder: switch (value['source_order']) {
+              final List<dynamic> order when order.every((item) => item is String) => order.cast<String>(),
+              _ => null,
+            },
           );
         } else {
           final tag = value?.toString() ?? '';
@@ -1064,6 +1077,8 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
     bool requireVerifiedIdentity = false,
     String? sourceIdentity,
     String? securityIdentity,
+    List<String>? sourceOrder,
+    bool profileMutationLeaseHeld = false,
   }) async {
     if (profileId.isEmpty || tag.isEmpty) return;
     Future<void> publish() async {
@@ -1079,6 +1094,7 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
             fingerprint: selectionFingerprint ?? _outboundListFingerprint(fingerprintTags),
             sourceIdentity: sourceIdentity,
             securityIdentity: securityIdentity,
+            sourceOrder: sourceOrder,
           ),
       };
       if (ambiguousTags.contains(tag) || (requireVerifiedIdentity && selectionFingerprint == null)) {
@@ -1089,15 +1105,108 @@ class SelectedProxyByProfileNotifier extends StateNotifier<Map<String, String>> 
       state = _stateFromEntries(nextEntries);
     }
 
-    if (_coordinator == null) {
+    if (_coordinator == null || profileMutationLeaseHeld) {
       await publish();
     } else {
       await _coordinator.run(publish);
     }
   }
+
+  /// Called under the profile mutation lease, while the old catalog still
+  /// exists. Older selections have a digest of its order, but lack the order
+  /// itself. Fill it in only after checking the exact old choice.
+  Future<void> rememberAndroidSubscriptionOrderBeforeRefresh(
+    String profileId,
+    Future<String> Function() readPreviousConfig, {
+    required String? origin,
+  }) async {
+    if (origin == null) return;
+    await _preferences.reload();
+    _entries = _readEntries(_preferences);
+    final entry = _entries[profileId];
+    if (entry == null || entry.sourceOrder != null || entry.sourceIdentity == null) return;
+    final raw = await readPreviousConfig();
+    final items = selectionOutboundsFromConfig(raw, selectableOutboundTagsFromConfig(raw));
+    if (rememberedForOutbounds(profileId, items, origin: origin) == null) return;
+    final entries = {
+      ..._entries,
+      profileId: _RememberedProxySelection(
+        tag: entry.tag,
+        fingerprint: entry.fingerprint,
+        sourceIdentity: entry.sourceIdentity,
+        securityIdentity: entry.securityIdentity,
+        sourceOrder: items.map(_selectionSource).toList(growable: false),
+      ),
+    };
+    if (await _preferences.setString(_selectedProxyByProfilePrefKey, jsonEncode(_entriesToJson(entries)))) {
+      _entries = entries;
+    }
+  }
 }
 
 extension VerifiedProxySelection on SelectedProxyByProfileNotifier {
+  /// A bound selection survives a reorder. If its server is gone, take the
+  /// first surviving successor, then wrap to the new catalog's first route.
+  ({String? tag})? androidSubscriptionSelectionForOutbounds(
+    String profileId,
+    Iterable<LocalOutbound> outbounds, {
+    required String? origin,
+  }) {
+    final entry = _entries[profileId];
+    final order = entry?.sourceOrder;
+    final selected = entry?.sourceIdentity;
+    if (origin == null ||
+        order == null ||
+        selected == null ||
+        entry!.fingerprint != selectionIdentityDigest([origin, ...order])) {
+      return null;
+    }
+    final previousIndex = order.indexOf(selected);
+    if (previousIndex < 0 || previousIndex != order.lastIndexOf(selected)) return null;
+
+    final bySource = <String, List<LocalOutbound>>{};
+    for (final item in outbounds) {
+      (bySource[_selectionSource(item)] ??= []).add(item);
+    }
+    String? usableTag(List<LocalOutbound> items) {
+      if (items.length != 1) return null;
+      final item = items.single;
+      return !item.selectionAmbiguous && item.selectionIdentity != null ? item.tag : null;
+    }
+
+    final current = bySource[selected];
+    if (current != null) return (tag: usableTag(current));
+    for (final source in order.skip(previousIndex + 1)) {
+      final candidates = bySource[source];
+      final tag = candidates == null ? null : usableTag(candidates);
+      if (tag != null) return (tag: tag);
+    }
+    return (tag: bySource.values.map(usableTag).whereType<String>().firstOrNull);
+  }
+
+  Future<void> reloadRememberedSelections() async {
+    await _preferences.reload();
+    _entries = SelectedProxyByProfileNotifier._readEntries(_preferences);
+  }
+
+  /// Publishes the next route and the new order after the refreshed profile
+  /// commits. The profile writer already owns the cross-isolate lease.
+  Future<void> rememberCommittedAndroidSubscriptionSelection(
+    String profileId,
+    String raw, {
+    required String? origin,
+  }) async {
+    if (origin == null) return;
+    await reloadRememberedSelections();
+    if (_entries[profileId]?.sourceOrder == null) return;
+    final items = selectionOutboundsFromConfig(raw, selectableOutboundTagsFromConfig(raw));
+    final selection = androidSubscriptionSelectionForOutbounds(profileId, items, origin: origin);
+    final tag = selection?.tag;
+    if (tag != null && rememberedForOutbounds(profileId, items, origin: origin) != tag) {
+      await selectForOutbounds(profileId, tag, items, origin: origin, profileMutationLeaseHeld: true);
+    }
+  }
+
   String? rememberedForOutbounds(String profileId, Iterable<LocalOutbound> outbounds, {String? origin}) {
     final items = outbounds.toList(growable: false);
     final entry = _entries[profileId];
@@ -1123,12 +1232,17 @@ extension VerifiedProxySelection on SelectedProxyByProfileNotifier {
     Iterable<LocalOutbound> items, {
     String? origin,
   }) async {
-    await _preferences.reload();
-    _entries = SelectedProxyByProfileNotifier._readEntries(_preferences);
+    await reloadRememberedSelections();
     return rememberedForOutbounds(profileId, items, origin: origin);
   }
 
-  Future<void> selectForOutbounds(String profileId, String tag, Iterable<LocalOutbound> outbounds, {String? origin}) {
+  Future<void> selectForOutbounds(
+    String profileId,
+    String tag,
+    Iterable<LocalOutbound> outbounds, {
+    String? origin,
+    bool profileMutationLeaseHeld = false,
+  }) {
     final items = outbounds.toList(growable: false);
     final matching = items.where((item) => item.tag == tag).toList(growable: false);
     final item = matching.length == 1 ? matching.single : null;
@@ -1141,6 +1255,8 @@ extension VerifiedProxySelection on SelectedProxyByProfileNotifier {
       requireVerifiedIdentity: true,
       sourceIdentity: item == null ? null : _selectionSource(item),
       securityIdentity: item?.selectionIdentity,
+      sourceOrder: origin == null ? null : items.map(_selectionSource).toList(growable: false),
+      profileMutationLeaseHeld: profileMutationLeaseHeld,
     );
   }
 }
@@ -1155,12 +1271,19 @@ final selectedProxyByProfileProvider = StateNotifierProvider<SelectedProxyByProf
 });
 
 class _RememberedProxySelection {
-  const _RememberedProxySelection({required this.tag, this.fingerprint, this.sourceIdentity, this.securityIdentity});
+  const _RememberedProxySelection({
+    required this.tag,
+    this.fingerprint,
+    this.sourceIdentity,
+    this.securityIdentity,
+    this.sourceOrder,
+  });
 
   final String tag;
   final String? fingerprint;
   final String? sourceIdentity;
   final String? securityIdentity;
+  final List<String>? sourceOrder;
 }
 
 Map<String, dynamic> _entriesToJson(Map<String, _RememberedProxySelection> entries) {
@@ -1171,6 +1294,7 @@ Map<String, dynamic> _entriesToJson(Map<String, _RememberedProxySelection> entri
         'fingerprint': entry.value.fingerprint,
         if (entry.value.sourceIdentity != null) 'source_identity': entry.value.sourceIdentity,
         if (entry.value.securityIdentity != null) 'security_identity': entry.value.securityIdentity,
+        if (entry.value.sourceOrder != null) 'source_order': entry.value.sourceOrder,
       },
   };
 }

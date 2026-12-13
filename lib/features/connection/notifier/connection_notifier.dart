@@ -945,8 +945,9 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       loggy.info("active profile changed, reconnecting");
       final intentGeneration = _connectIntentGeneration;
       final abortToken = _abortToken;
+      final recoverAndroidRefresh = Platform.isAndroid && profileRefresh;
       bool profileReconnectIsCurrent() =>
-          !(usesWindowsVpnLifecycle || Platform.isMacOS) ||
+          !(usesWindowsVpnLifecycle || Platform.isMacOS || recoverAndroidRefresh) ||
           (intentGeneration == _connectIntentGeneration && abortToken == _abortToken && !_manualDisconnectRequested);
       await _singleStart.run(
         () async {
@@ -1006,6 +1007,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
                 profile,
                 disableMemoryLimit,
                 retryWindowsRoute: true,
+              ),
+              ConnectionRepositoryImpl() when recoverAndroidRefresh => connectionRepo.reconnect(
+                profile,
+                disableMemoryLimit,
+                recoverAndroidRefresh: true,
               ),
               _ => connectionRepo.reconnect(profile, disableMemoryLimit),
             };

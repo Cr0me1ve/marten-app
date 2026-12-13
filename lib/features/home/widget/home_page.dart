@@ -16,6 +16,7 @@ import 'package:marten/features/home/widget/connection_button.dart';
 import 'package:marten/features/home/widget/subscription_panel.dart';
 import 'package:marten/features/profile/notifier/active_profile_notifier.dart';
 import 'package:marten/gen/assets.gen.dart';
+import 'package:marten/utils/platform_utils.dart';
 
 const _backgroundColor = Color(0xFF0D0C0E);
 
@@ -38,6 +39,15 @@ class HomePage extends HookConsumerWidget {
       final remembered = ref
           .read(selectedProxyByProfileProvider.notifier)
           .rememberedForOutbounds(activeProfile.id, outbounds, origin: routeSelectionOrigin(activeProfile));
+      final androidSelection = PlatformUtils.isAndroid
+          ? ref
+                .read(selectedProxyByProfileProvider.notifier)
+                .androidSubscriptionSelectionForOutbounds(
+                  activeProfile.id,
+                  outbounds,
+                  origin: routeSelectionOrigin(activeProfile),
+                )
+          : null;
       final tag = resolveSelectedOutboundTag(
         tags,
         pending: ref
@@ -49,9 +59,10 @@ class HomePage extends HookConsumerWidget {
               revision: activeProfile.revision,
             ),
         remembered: remembered,
+        androidSubscriptionSelection: androidSelection,
       );
       if (tag == null || tag.isEmpty) return;
-      if (remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag)) {
+      if (androidSelection == null && remembered != tag && !ambiguousSelectionTags(outbounds).contains(tag)) {
         await ref
             .read(selectedProxyByProfileProvider.notifier)
             .selectForOutbounds(activeProfile.id, tag, outbounds, origin: routeSelectionOrigin(activeProfile));

@@ -31,6 +31,9 @@ void main() {
     final compactProviderSource = _stripWhitespaceAndComments(extensionProviderSource);
     final compactMethodSource = _stripWhitespaceAndComments(methodHandlerSource);
     final compactAppDelegateSource = _stripWhitespaceAndComments(appDelegateSource);
+    final compactPacketTunnelStartBody = _stripWhitespaceAndComments(
+      _swiftFunctionBody(extensionProviderSource, 'startTunnel'),
+    );
     final allSources = '$compactInterfaceSource\n$compactProviderSource\n$compactMethodSource';
     final compactBaseXcconfigSource = _stripWhitespaceAndComments(baseXcconfigSource);
 
@@ -87,9 +90,9 @@ void main() {
       reason: "The setup bridge must pass Flutter's incoming mode to MobileSetup, never a hard-coded background mode",
     );
     expect(
-      _hasMobileSetupWithAtLeastFourArgs(compactProviderSource),
+      _hasMobileSetupPacketTunnelWithPlatformAsPacketFlowProvider(compactPacketTunnelStartBody),
       isTrue,
-      reason: 'ExtensionProvider must call MobileSetup with positional arguments',
+      reason: 'ExtensionProvider must call MobileSetupPacketTunnel with the platform as both platform and packet-flow provider',
     );
 
     // Required Libbox platform-interface method names.
@@ -671,6 +674,13 @@ bool _hasMobileSetupWithAtLeastFourArgs(String compactSource) {
     final argCount = args.split(',').where((part) => part.trim().isNotEmpty).length;
     return argCount >= 4;
   });
+}
+
+bool _hasMobileSetupPacketTunnelWithPlatformAsPacketFlowProvider(String compactSource) {
+  return RegExp(
+    r'MobileSetupPacketTunnel\([\s\S]*?,platformInterface,platformInterface,&setupError\)',
+    multiLine: true,
+  ).hasMatch(compactSource);
 }
 
 bool _mobileSetupUsesIncomingMode(String compactSource) {

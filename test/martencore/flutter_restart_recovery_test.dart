@@ -176,6 +176,54 @@ void main() {
     });
   });
 
+  test('Android refresh transfers staged config to native recovery and waits for current-session proof', () {
+    final source = File('lib/martencore/marten_core_service.dart').readAsStringSync();
+    final restartStart = source.indexOf('TaskEither<String, Unit> restart(');
+    final recoveryStart = source.indexOf('Future<Either<String, Unit>> _recoverPreparedAndroidRestart(');
+    final recoveryEnd = source.indexOf('bool _isExpectedRestartTransportShutdown(', recoveryStart);
+    expect(restartStart, isNonNegative);
+    expect(recoveryStart, greaterThan(restartStart));
+    expect(recoveryEnd, greaterThan(recoveryStart));
+
+    final restartBlock = source.substring(restartStart, recoveryStart);
+    final recoveryBlock = source.substring(recoveryStart, recoveryEnd);
+    final prepare = restartBlock.indexOf(
+      'core.prepareFlutterRestart(restartToken, path, name, disableMemoryLimit)',
+    );
+    final refreshHandoff = restartBlock.indexOf(
+      'if (recoverAndroidRefresh) return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);',
+    );
+    final grpcRestart = restartBlock.indexOf('core.backgroundControlClient.restart(');
+
+    expect(prepare, isNonNegative);
+    expect(refreshHandoff, greaterThan(prepare));
+    expect(grpcRestart, greaterThan(refreshHandoff));
+    expect(
+      restartBlock.substring(refreshHandoff, grpcRestart),
+      contains('return _recoverPreparedAndroidRestart(restartToken, isCurrentRestart);'),
+      reason: 'the native refresh handoff must carry the token whose exact path, name, and memory policy were staged',
+    );
+    expect(recoveryBlock, isNot(contains('core.backgroundControlClient.restart(')));
+
+    final nativeProof = recoveryBlock.indexOf('if (await core.recoverFlutterRestart(token) && await isCurrent())');
+    final startedState = recoveryBlock.indexOf('_setCurrentState(const CoreStatus.started());', nativeProof);
+    final completion = recoveryBlock.indexOf('_nativeRestartCompleted = true;', startedState);
+    final currentRecheck = recoveryBlock.indexOf('if (await isCurrent())', completion);
+    final successSignal = recoveryBlock.indexOf(
+      'ref.read(coreRestartSignalProvider.notifier).restart();',
+      currentRecheck,
+    );
+    final success = recoveryBlock.indexOf('return right(unit);', successSignal);
+    final cancelled = recoveryBlock.indexOf('return left(coreOperationCancelledMessage);', success);
+    expect(nativeProof, isNonNegative);
+    expect(startedState, greaterThan(nativeProof));
+    expect(completion, greaterThan(startedState));
+    expect(currentRecheck, greaterThan(completion));
+    expect(successSignal, greaterThan(currentRecheck));
+    expect(success, greaterThan(successSignal));
+    expect(cancelled, greaterThan(success));
+  });
+
   test('exact incomplete-stop error transfers the prepared config to native recovery until proof completes', () async {
     final recoveryProof = Completer<bool>();
     await _withRestartHarness(

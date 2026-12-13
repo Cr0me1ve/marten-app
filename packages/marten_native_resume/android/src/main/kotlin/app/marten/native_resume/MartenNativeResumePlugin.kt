@@ -100,7 +100,12 @@ class MartenNativeResumePlugin : FlutterPlugin, MethodChannel.MethodCallHandler 
                 val path = arguments["path"] as? String
                     ?: return result.error("invalid_arguments", "missing native resume path", null)
                 val name = arguments["name"] as? String ?: ""
-                { NativeResumeConfigPublisher.store(context, File(path), name); true }
+                {
+                    val refresh = NativeResumeConfigPublisher.captureActiveSubscriptionRefresh?.invoke()
+                    val stored = NativeResumeConfigPublisher.store(context, File(path), name)
+                    refresh?.invoke(stored, name)
+                    true
+                }
             }
 
             "clear" -> {
