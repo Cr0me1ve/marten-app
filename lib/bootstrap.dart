@@ -130,7 +130,7 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env) async
   }
   if (networkServicesAdmitted && hasSubscriptionPushConsent(container.read(sharedPreferencesProvider).requireValue)) {
     registerSubscriptionPushBackgroundHandler();
-  } else {
+  } else if (PlatformUtils.isAndroid) {
     Logger.bootstrap.info('deferring subscription push handler until a VPN-admitted process');
   }
 
@@ -225,7 +225,7 @@ Future<void> _warmUpAfterFirstFrame(
   stopWatch.stop();
   unawaited(_warmUpDeferredLogServices(container));
   if (networkServicesAdmitted) {
-    unawaited(_warmUpDeferredProfileServices(container, debug));
+    if (!isFirebaseDisabledOnIOS) unawaited(_warmUpDeferredProfileServices(container, debug));
   } else {
     Logger.bootstrap.info('skipping deferred profile networking without strict VPN admission');
   }

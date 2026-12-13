@@ -46,7 +46,7 @@ Source pushes and pull requests run the Flutter test suite on GitHub-hosted runn
 
 ## Optional Firebase setup
 
-Firebase configuration files are intentionally excluded from the repository. Push updates and Crashlytics reporting are optional and require separate opt-ins. A build can provide its own `android/app/google-services.json` or `Runner/MartenFirebase-Info.plist` under the iOS or macOS platform directory. Without these files, the rest of the app works with both Firebase integrations disabled.
+Firebase configuration files are intentionally excluded from the repository. Push updates and Crashlytics reporting are optional and require separate opt-ins. A build can provide its own `android/app/google-services.json` or `Runner/MartenFirebase-Info.plist` under the iOS or macOS platform directory. iOS also requires `--dart-define=MARTEN_IOS_FIREBASE=true`. Without the required configuration, the rest of the app works with both Firebase integrations disabled.
 
 ## Subscription refresh API
 

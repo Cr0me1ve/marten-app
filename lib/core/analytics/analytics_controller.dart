@@ -52,7 +52,8 @@ class AnalyticsController extends _$AnalyticsController with AppLogger {
 
   SharedPreferences get _preferences => ref.read(sharedPreferencesProvider).requireValue;
 
-  bool get _supportsCrashlytics => !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+  bool get _supportsCrashlytics =>
+      !kIsWeb && !isFirebaseDisabledOnIOS && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
 
   Future<void> _updateAndroidCoreCollection(bool enabled) async {
     if (!Platform.isAndroid) return;

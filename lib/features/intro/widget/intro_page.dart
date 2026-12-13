@@ -19,12 +19,10 @@ class IntroPage extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final t = ref.watch(translationsProvider).requireValue;
     final theme = Theme.of(context);
-    final showDiagnostics = const {
-      TargetPlatform.android,
-      TargetPlatform.iOS,
-      TargetPlatform.macOS,
-    }.contains(theme.platform);
-    final showPush = theme.platform == TargetPlatform.android || theme.platform == TargetPlatform.iOS;
+    final hideFirebase = theme.platform == TargetPlatform.iOS && !iosFirebaseEnabled;
+    final showPush =
+        !hideFirebase && (theme.platform == TargetPlatform.android || theme.platform == TargetPlatform.iOS);
+    final showDiagnostics = showPush || theme.platform == TargetPlatform.macOS;
     final acknowledged = useState(false);
     final diagnostics = useState(false);
     final push = useState(false);
@@ -41,7 +39,11 @@ class IntroPage extends HookConsumerWidget {
         if (prefs.getBool('intro_completed') == true) throw StateError('privacy_save');
         // Save choices while the disclosure gate is still closed. A failed
         // write leaves onboarding visible and optional networking disabled.
-        await ref.read(analyticsControllerProvider.notifier).disableAnalytics();
+        if (isFirebaseDisabledOnIOS) {
+          if (!await prefs.setBool(enableAnalyticsPrefKey, false)) throw StateError('privacy_save');
+        } else {
+          await ref.read(analyticsControllerProvider.notifier).disableAnalytics();
+        }
         await ref.read(Preferences.subscriptionPushConsent.notifier).update(push.value);
         if (prefs.getBool(subscriptionPushConsentPrefKey) != push.value) throw StateError('privacy_save');
         await ref.read(Preferences.privacyDisclosure.notifier).update(privacyDisclosureVersion);
@@ -131,10 +133,11 @@ class IntroPage extends HookConsumerWidget {
                       value: push.value,
                       onChanged: isStarting.value ? null : (value) => push.value = value,
                     ),
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(t.intro.optionalNote, style: theme.textTheme.bodySmall),
-                  ),
+                  if (!hideFirebase)
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(t.intro.optionalNote, style: theme.textTheme.bodySmall),
+                    ),
                   TextButton.icon(
                     onPressed: () => UriUtils.tryLaunch(Uri.parse(Constants.privacyPolicyUrl)),
                     icon: const Icon(Icons.privacy_tip_outlined),

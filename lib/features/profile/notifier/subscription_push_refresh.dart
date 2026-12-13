@@ -140,7 +140,7 @@ class SubscriptionPushRefreshService with WidgetsBindingObserver, AppLogger {
   bool get _canWork => !_disposed && !_suspended && _isMobile && _hasConsent && !strictVpnEgressGate.isSealed;
 
   Future<void> applyConsent() {
-    if (_disposed || !_isMobile) return Future<void>.value();
+    if (_disposed || !_isMobile || isFirebaseDisabledOnIOS) return Future<void>.value();
     if (_hasConsent) return initialize();
     _suspended = true;
     for (final registration in _activeRegistrations.values) {
@@ -446,13 +446,14 @@ class SubscriptionPushRefreshService with WidgetsBindingObserver, AppLogger {
 }
 
 void registerSubscriptionPushBackgroundHandler() {
-  if (!PlatformUtils.isMobile || _backgroundHandlerRegistered) return;
+  if (!PlatformUtils.isMobile || isFirebaseDisabledOnIOS || _backgroundHandlerRegistered) return;
   _backgroundHandlerRegistered = true;
   FirebaseMessaging.onBackgroundMessage(subscriptionRefreshPushBackgroundHandler);
 }
 
 @pragma('vm:entry-point')
 Future<void> subscriptionRefreshPushBackgroundHandler(RemoteMessage message) async {
+  if (isFirebaseDisabledOnIOS) return;
   WidgetsFlutterBinding.ensureInitialized();
   DartPluginRegistrant.ensureInitialized();
   final preferences = await SharedPreferences.getInstance();

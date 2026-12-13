@@ -11,6 +11,28 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  testWidgets('iOS exposes Firebase choices only when the build opts in', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    await _pumpIntroPage(tester, preferences, platform: TargetPlatform.iOS);
+
+    expect(_optionalSwitches(tester), hasLength(iosFirebaseEnabled ? 2 : 0));
+    expect(find.byKey(const Key('intro-diagnostics')), iosFirebaseEnabled ? findsOneWidget : findsNothing);
+    expect(find.byKey(const Key('intro-push')), iosFirebaseEnabled ? findsOneWidget : findsNothing);
+    expect(find.text('Your connection. Your data. Your choice.'), findsOneWidget);
+    expect(find.byKey(const Key('intro-acknowledgement')), findsOneWidget);
+    expect(_startButton(tester).onPressed, isNull);
+    expect(preferences.getInt(privacyDisclosureVersionPrefKey), isNull);
+    if (!iosFirebaseEnabled) {
+      expect(find.textContaining('Firebase'), findsNothing);
+    }
+
+    await _tapDisclosureAcknowledgement(tester);
+
+    expect(_startButton(tester).onPressed, isNotNull);
+    expect(preferences.getInt(privacyDisclosureVersionPrefKey), isNull, reason: 'privacy is saved only on Start');
+  });
+
   testWidgets('optional choices start off and Start stays disabled until acknowledgement', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
@@ -87,7 +109,11 @@ void main() {
   });
 }
 
-Future<void> _pumpIntroPage(WidgetTester tester, SharedPreferences preferences) async {
+Future<void> _pumpIntroPage(
+  WidgetTester tester,
+  SharedPreferences preferences, {
+  TargetPlatform platform = TargetPlatform.android,
+}) async {
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -96,7 +122,7 @@ Future<void> _pumpIntroPage(WidgetTester tester, SharedPreferences preferences) 
         analyticsControllerProvider.overrideWith(_TestAnalyticsController.new),
       ],
       child: MaterialApp(
-        theme: ThemeData(platform: TargetPlatform.iOS),
+        theme: ThemeData(platform: platform),
         home: const IntroPage(),
       ),
     ),

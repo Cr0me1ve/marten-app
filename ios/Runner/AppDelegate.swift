@@ -32,9 +32,15 @@ enum AppBadge {
         GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
         registerHandlers(with: engineBridge.pluginRegistry)
         Self.registerOptionalFirebase(with: engineBridge.pluginRegistry)
+        // An update can inherit APNs registration from an older build.
+        if !engineBridge.pluginRegistry.hasPlugin("FLTFirebaseCorePlugin"),
+           UIApplication.shared.isRegisteredForRemoteNotifications {
+            UIApplication.shared.unregisterForRemoteNotifications()
+        }
     }
     
     static func registerOptionalFirebase(with registry: FlutterPluginRegistry) {
+        guard registry.hasPlugin("FLTFirebaseCorePlugin") else { return }
         let registrar = registry.registrar(forPlugin: "MartenOptionalFirebase")!
         FlutterMethodChannel(name: "app.marten.client/optional_firebase", binaryMessenger: registrar.messenger())
             .setMethodCallHandler { call, result in

@@ -1,4 +1,9 @@
+import 'package:marten/utils/platform_utils.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+const iosFirebaseEnabled = bool.fromEnvironment('MARTEN_IOS_FIREBASE');
+
+bool get isFirebaseDisabledOnIOS => PlatformUtils.isIOS && !iosFirebaseEnabled;
 
 const privacyDisclosureVersion = 1;
 const privacyDisclosureVersionPrefKey = 'privacy_disclosure_version';
@@ -10,9 +15,12 @@ bool hasAcceptedPrivacyDisclosure(SharedPreferences preferences) =>
 
 // The legacy default-on flag is never evidence of informed consent.
 bool hasCrashReportingConsent(SharedPreferences preferences) =>
+    !isFirebaseDisabledOnIOS &&
     hasAcceptedPrivacyDisclosure(preferences) &&
     preferences.get(crashReportingConsentVersionPrefKey) == privacyDisclosureVersion &&
     preferences.get('enable_analytics') == true;
 
 bool hasSubscriptionPushConsent(SharedPreferences preferences) =>
-    hasAcceptedPrivacyDisclosure(preferences) && preferences.get(subscriptionPushConsentPrefKey) == true;
+    !isFirebaseDisabledOnIOS &&
+    hasAcceptedPrivacyDisclosure(preferences) &&
+    preferences.get(subscriptionPushConsentPrefKey) == true;

@@ -5,6 +5,7 @@ import 'package:marten/core/localization/locale_extensions.dart';
 import 'package:marten/core/localization/locale_preferences.dart';
 import 'package:marten/core/localization/translations.dart';
 import 'package:marten/core/preferences/general_preferences.dart';
+import 'package:marten/core/preferences/privacy_consent.dart';
 import 'package:marten/core/router/dialog/dialog_notifier.dart';
 import 'package:marten/core/theme/app_theme_mode.dart';
 import 'package:marten/core/theme/theme_preferences.dart';
@@ -48,7 +49,7 @@ class EnableAnalyticsPrefTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (!(PlatformUtils.isAndroid || PlatformUtils.isIOS || PlatformUtils.isMacOS)) {
+    if (isFirebaseDisabledOnIOS || !(PlatformUtils.isAndroid || PlatformUtils.isIOS || PlatformUtils.isMacOS)) {
       return const SizedBox.shrink();
     }
 
@@ -106,6 +107,7 @@ class SubscriptionPushConsentPrefTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (isFirebaseDisabledOnIOS) return const SizedBox.shrink();
     final t = ref.watch(translationsProvider).requireValue;
     return SwitchListTile.adaptive(
       title: Text(t.intro.pushTitle),
